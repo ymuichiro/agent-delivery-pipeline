@@ -8,15 +8,20 @@ Agent Delivery Pipeline is a Canvas extension for the GitHub Copilot app. It giv
 
 You need a GitHub Copilot app with Canvas extension support, the Copilot CLI, and Node.js 22.16 or later with `node:sqlite`. Pull request status checks use an authenticated GitHub MCP connection in Copilot or an authenticated GitHub CLI (`gh`).
 
-Clone this repository and install the plugin from its root.
+Clone this repository and load the plugin from the parent directory.
 
 ```sh
 git clone https://github.com/ymuichiro/agent-delivery-pipeline.git
-cd agent-delivery-pipeline
-copilot plugin install .
+copilot --plugin-dir ./agent-delivery-pipeline
 ```
 
-For local development, load the checkout with `copilot --plugin-dir .`. In the GitHub Copilot app, enable the plugin and open the **Agent Delivery Pipeline** Canvas.
+Direct installation from a local path is deprecated by Copilot CLI. If you need that workflow, run it from the same parent directory.
+
+```sh
+copilot plugin install ./agent-delivery-pipeline
+```
+
+In the GitHub Copilot app, enable the plugin and open the **Agent Delivery Pipeline** Canvas.
 
 ## Track a task
 
@@ -39,7 +44,10 @@ Use the repository's issue tracker for questions and bug reports. Include the pl
 
 ## Test locally
 
+From the parent directory used above, enter the checkout and run the tests.
+
 ```sh
+cd agent-delivery-pipeline
 node --test com.github.copilot/extensions/agent-delivery-pipeline/state.test.mjs
 ```
 
