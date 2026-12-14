@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "initialization": "module",
+  "canvases": [
+    {
+      "id": "agent-delivery-pipeline",
+      "displayName": "Agent Delivery Pipeline",
+      "description": "Manage development tasks across GitHub Copilot Desktop.",
+      "actions": [
+        {
+          "name": "get_board",
+          "description": "Get all globally managed tasks."
+        },
+        {
+          "name": "get_task",
+          "description": "Get one task and its history.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "taskId": { "type": "string" }
+            },
+            "required": ["taskId"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "get_attention",
+          "description": "Get tasks needing human attention."
+        },
+        {
+          "name": "get_definitions",
+          "description": "Get stage, gate, and completion definitions."
+        }
+      ]
+    }
+  ]
+}

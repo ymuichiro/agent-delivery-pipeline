@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agent-delivery-pipeline",
+  "description": "Track development tasks across GitHub Copilot sessions in a read-only Canvas with stage gates, verification evidence, human approval status, and pull request merge status.",
+  "version": "1.0.0",
+  "author": { "name": "ymuichiro" },
+  "repository": "https://github.com/ymuichiro/agent-delivery-pipeline",
+  "license": "MIT",
+  "keywords": ["canvas", "copilot-extension", "multi-agent", "task-management", "quality-gates"],
+  "extensions": {
+    "com.github.copilot": {
+      "logo": "assets/preview.png"
+    }
+  }
+}
