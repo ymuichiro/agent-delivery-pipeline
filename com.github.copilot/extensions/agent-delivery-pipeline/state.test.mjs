@@ -612,3 +612,35 @@ test("MCP errors and unstructured error text cannot confirm a PR merge", () => {
     assert.equal(parseMcpMergedStatus({ structuredContent: { merged: true, state: "closed" } }).merged, true);
     assert.equal(parseMcpMergedStatus({ content: [{ type: "text", text: '{"state":"closed","merged":false}' }] }).merged, false);
 });
+
+test("a legacy writer cannot erase a verified DONE merge or restore it to pending work", (t) => {
+    const { store, databasePath } = temporaryStore(t);
+    const task = createTask(store, "Restore merge evidence", { prUrl });
+    prepareCompletion(store, task);
+    const done = merge(store, task);
+    assert.equal(done.stage, "DONE");
+    const db = new DatabaseSync(databasePath);
+    t.after(() => db.close());
+    // Original completion history did not yet include the URL.
+    db.prepare("UPDATE history SET detail = json_remove(detail, '$.prUrl') WHERE task_id = ? AND action = 'pr_status_synced_and_completed'").run(task.id);
+    const write = db.prepare("UPDATE tasks SET stage = ?, data = ? WHERE id = ?");
+    const legacy = JSON.parse(db.prepare("SELECT data FROM tasks WHERE id = ?").get(task.id).data);
+    delete legacy.prPoll.known;
+    write.run("DONE", JSON.stringify(legacy), task.id);
+    assert.equal(store.getTask(task.id).prPoll.known, true);
+    // A newer reader may already have persisted false after the older writer.
+    legacy.prPoll.known = legacy.prPoll.merged = legacy.prMerged = false;
+    write.run("DONE", JSON.stringify(legacy), task.id);
+    const [restored] = store.listTasks();
+    assert.equal(restored.prMerged, true);
+    assert.equal(restored.gates.at(-1).conditions.find(item => item.id === "C-06").evaluation, "PASSED");
+    assert.equal(restored.completedAt, done.completedAt);
+    legacy.stage = "APPROVAL";
+    write.run("APPROVAL", JSON.stringify(legacy), task.id);
+    assert.equal(store.getTask(task.id).prMerged, false);
+    assert.equal(store.transition(task.id, "DONE").accepted, false);
+    legacy.stage = "DONE";
+    legacy.prPoll.checkedAt = "2020-01-01T00:00:00Z";
+    write.run("DONE", JSON.stringify(legacy), task.id);
+    assert.equal(store.getTask(task.id).prMerged, false);
+});

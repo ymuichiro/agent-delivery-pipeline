@@ -645,10 +645,30 @@ export function createTaskStore(databasePath) {
         return cloneDefinitions(parse(row.value));
     }
 
+    function readStoredTask(row) {
+        const task = parse(row.data);
+        // Older clients omit known on save, even when the merge check completed the task.
+        // Only restore a matching system check on an already completed task.
+        if (task.stage === "DONE" && task.prUrl && task.prPoll?.checkedAt && task.prPoll.known !== true) {
+            const entry = db.prepare(`
+                SELECT detail FROM history
+                WHERE task_id = ? AND actor = 'system'
+                  AND action IN ('pr_status_synced_and_completed', 'pr_status_synced')
+                ORDER BY id DESC LIMIT 1
+            `).get(task.id);
+            const check = entry && parse(entry.detail);
+            if (check?.known === true && check.merged === true && !check.error &&
+                check.checkedAt === task.prPoll.checkedAt && (!check.prUrl || check.prUrl === task.prUrl)) {
+                task.prPoll = check;
+            }
+        }
+        return normalizeTask(task, getDefinitions());
+    }
+
     function getTaskOrThrow(taskId) {
         const row = db.prepare("SELECT data FROM tasks WHERE id = ?").get(taskId);
         if (!row) throw new Error(`Task "${taskId}" was not found`);
-        return normalizeTask(parse(row.data), getDefinitions());
+        return readStoredTask(row);
     }
 
     function saveTask(task, actor, action, detail = {}) {
@@ -670,7 +690,7 @@ export function createTaskStore(databasePath) {
         const cutoff = Date.now() - 24 * 60 * 60 * 1000;
         const rows = db.prepare("SELECT data FROM tasks WHERE status = 'RUNNING'").all();
         for (const row of rows) {
-            const task = normalizeTask(parse(row.data), getDefinitions());
+            const task = readStoredTask(row);
             if (Date.parse(task.lastActivityAt) < cutoff) {
                 task.status = "UNKNOWN";
                 task.nextAction = "Confirm execution state and resume or stop this task.";
@@ -683,7 +703,7 @@ export function createTaskStore(databasePath) {
         const cutoff = Date.now() - ARCHIVE_AFTER_MS;
         const rows = db.prepare("SELECT data FROM tasks WHERE stage = 'DONE'").all();
         for (const row of rows) {
-            const task = normalizeTask(parse(row.data), getDefinitions());
+            const task = readStoredTask(row);
             if (task.archived) continue;
             if (!task.completedAt) {
                 task.completedAt = task.updatedAt || task.createdAt || now();
@@ -799,7 +819,7 @@ export function createTaskStore(databasePath) {
             refreshArchiveTasks();
             return db.prepare("SELECT data FROM tasks ORDER BY updated_at DESC").all()
                 .map((row) => {
-                    const task = normalizeTask(parse(row.data), getDefinitions());
+                    const task = readStoredTask(row);
                     persistNormalizedTask(task);
                     return summarize(task);
                 })
@@ -1107,7 +1127,7 @@ export function createTaskStore(databasePath) {
             const rows = db.prepare("SELECT data FROM tasks").all();
             const changed = [];
             for (const row of rows) {
-                const task = normalizeTask(parse(row.data), getDefinitions());
+                const task = readStoredTask(row);
                 if (!task.sessions.some((session) => session.id === id) &&
                     task.sessionId !== id) {
                     continue;
@@ -1288,7 +1308,7 @@ export function createTaskStore(databasePath) {
                 persistNormalizedTask(task);
             } else {
                 const action = isPr ? "pr_status_synced" : "issue_status_synced";
-                saveTask(task, actor, completed ? action + "_and_completed" : action, result);
+                saveTask(task, actor, completed ? action + "_and_completed" : action, { ...result, [urlKey]: task[urlKey] });
             }
             return summarize(task);
         });
@@ -1333,7 +1353,7 @@ export function createTaskStore(databasePath) {
             refreshStaleTasks();
             refreshArchiveTasks();
             return db.prepare("SELECT data FROM tasks ORDER BY updated_at DESC").all()
-                .map((row) => summarize(normalizeTask(parse(row.data), getDefinitions())))
+                .map((row) => summarize(readStoredTask(row)))
                 .filter((task) => task.archived);
         });
     }
