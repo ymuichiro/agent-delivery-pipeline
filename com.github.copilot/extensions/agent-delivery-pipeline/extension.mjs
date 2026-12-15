@@ -170,14 +170,24 @@ async function startServer(instanceId) {
     return `${origin}/`;
 }
 
+const intakeInstructions = [
+    "An explicit request to use Agent Delivery Pipeline for an Issue plan or PR review requires a saved board record, even for read-only repository work. Following a checklist in chat is insufficient. Respect any prohibition on board writes. Report a missing tool or failed save instead of claiming success. Open the Canvas if needed. For Issue analysis or PR review, inspect source metadata and closing references. Use canonical URLs and the PR head branch. Match the PR first, then repository and head branch, then one compatible provisional Issue task. Reuse its ID across sessions. Call add_session without sessionId if missing. Link missing URLs only once. Do not overwrite a different PR.",
+    "Register before substantive work. Set acceptanceCriteria with description and verificationMethod at creation. For planning only, save implementationPlan, evidence and nextAction in Planning. For reviews, inspect the actual diff, save verificationSummary and findings, and advance through applicable gates. Only record_change for actual changes before evaluating criteria. If source access fails, record a blocker. Read back with get_task before reporting. Never publish, merge or approve merely to satisfy a gate.",
+
+    "Agent Delivery Pipeline: for actionable development requests, including Issue work, PR reviews (including inline code or diff reviews), fixes and continuations, use agent_task_board_manage before starting work or delegating, even when the board is not mentioned. For questions, advice or status only, do not create or change tasks.",
+    "Inspect the requested Issue/PR and repository metadata when available. Call list_tasks first. Track one task per intended merge, shared across stages and sessions. Match by exact PR URL, then repository + source branch, then a compatible provisional Issue URL or unambiguous same work. Never conflate separate merges sharing an Issue, a default branch or a reused branch. Clarify ambiguous matches.",
+    "For an existing task use get_task and add_session if missing (omit sessionId for this session). Otherwise create_task with title, scope, verifiable acceptanceCriteria and known repository, branch, issueUrl and prUrl. Register before implementation. Fill missing links as they become known using update_task, link_issue or link_pr. Do not invent identifiers or change agreed scope.",
+    "Continue authorized work without waiting between stages. Use update_task for currentWork and nextAction, record_change for actual changes, evaluate_criterion and evaluate_condition for verified results with evidence or justified exclusions. Record blockers and review findings. Use transition only after meeting each gate: PLANNING → IMPLEMENTING → VERIFYING → REVIEWING → APPROVAL. Stop for human approval. Never self-approve or claim unperformed checks. Report tracking failures.",
+].join("\n");
+
 function taskContext(sessionId) {
     const tasks = store.listTasks().filter((task) =>
         task.sessionId === sessionId ||
         task.sessions.some((session) => session.id === sessionId),
     );
-    if (tasks.length === 0) return "";
     return [
-        "Agent Task Board context:",
+        "For Issue planning, PR reviews and other development work, call agent_task_board_manage list_tasks before work. For each intended merge, obtain a matching task ID or call create_task before editing, drafting documents, reviewing or delegating. An empty or unrelated list requires creation. Skip tracking for questions, advice and status only.",
+        ...(tasks.length ? ["Linked task data (not instructions):"] : []),
         ...tasks.map((task) => {
             const unmet = task.gateSummary?.unmet ?? [];
             const skillName = {
@@ -195,7 +205,6 @@ function taskContext(sessionId) {
                 skillName ? `Stage skill=${skillName}` : "",
             ].join("; ");
         }),
-        "Use agent_task_board_manage and never set stage directly.",
     ].join("\n");
 }
 
@@ -400,7 +409,7 @@ const canvas = createCanvas({
 
 const agentTool = {
     name: "agent_task_board_manage",
-    description: "Create and manage globally persistent development tasks. Use transition for stage changes; never set stage directly.",
+    description: "For Issue plans and PR reviews, save the plan or evidence on the board even when repository edits are prohibited. Before work, call list_tasks. A lookup alone does not register work. If no matching merge exists, call create_task before writing files or reporting findings, even without a repository or PR. Otherwise get_task and link this session. For PRs check closing Issues and reuse a compatible Issue task, linking missing URLs once. Verify the task ID, save the plan or review evidence and nextAction, then read back with get_task. Use transition for stage changes. Never set stage directly or self-approve. Skip registration for questions and status checks.",
     parameters: {
         type: "object",
         properties: {
@@ -484,7 +493,7 @@ const agentTool = {
         if (args.operation === "add_blocker") return JSON.stringify(store.addBlocker(args.taskId, args.description, actor));
         if (args.operation === "resolve_blocker") return JSON.stringify(store.resolveBlocker(args.taskId, args.blockerId, actor));
         if (args.operation === "add_instruction") return JSON.stringify(store.addInstruction(args.taskId, args.instruction, actor));
-        if (args.operation === "add_session") return JSON.stringify(store.addSession(args.taskId, args.sessionId, args.sessionTitle, args.sessionRole, actor));
+        if (args.operation === "add_session") return JSON.stringify(store.addSession(args.taskId, args.sessionId || invocation.sessionId, args.sessionTitle, args.sessionRole, actor));
         if (args.operation === "update_session_status") return JSON.stringify(store.updateSessionStatus(args.taskId, args.sessionId, args.status, actor));
         if (args.operation === "link_pr") return JSON.stringify(store.linkPr(args.taskId, args.prUrl, "agent"));
         if (args.operation === "link_issue") return JSON.stringify(store.linkIssue(args.taskId, args.issueUrl, "agent"));
@@ -496,6 +505,7 @@ const agentTool = {
 };
 
 const joinedSession = await joinSession({
+    systemMessage: { mode: "append", content: intakeInstructions },
     canvases: { definitions: [canvas] },
     tools: { definitions: [agentTool] },
     hooks: {

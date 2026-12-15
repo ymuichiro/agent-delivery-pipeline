@@ -25,9 +25,13 @@ In the GitHub Copilot app, enable the plugin and open the **Agent Delivery Pipel
 
 ## Track a task
 
-1. In a Copilot session, ask the agent to create a board task using `agent_task_board_manage`. Give it a title, scope, repository, and acceptance criteria. To continue an existing task in another session, give the agent its task ID and ask it to link the session.
-2. Ask the agent to follow the stage skill for Planning, Implementing, Verifying, Reviewing, or Approval. The agent can record evidence, blockers, and review findings. Stage gates check the recorded outcomes before advancing the task.
-3. Open the Canvas to follow progress. Filter by repository or select **Needs Attention** to find blocked tasks and decisions that need your input. Open a task to see its gate status, verification evidence, linked sessions, and history.
+In a Copilot session or Project, paste the issue or PR URL and name the Canvas in your request.
+
+> Track this in Agent Delivery Pipeline. Plan verification for `<issue URL>`.
+
+> Track this in Agent Delivery Pipeline. Review `<PR URL>` against issue #123.
+
+Open **Agent Delivery Pipeline** to check the plan or review evidence. Use one task per merge. If the task is missing, ask Copilot to save it to the board. To resume a specific task, include its ID.
 
 The Canvas provides a read-only view of approval status.
 
