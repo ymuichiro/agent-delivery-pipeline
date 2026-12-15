@@ -5,7 +5,7 @@ description: Run task-specific verification and evaluate Acceptance Criteria wit
 
 # Verification Gate
 
-Follow `agent-task-board-intake` if the task for this merge has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
+Follow `agent-task-board-intake` if the task for this Issue has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
 
 Required conditions: V-01, V-02, V-03, V-04, V-05, V-06, V-07.
 

@@ -5,7 +5,7 @@ description: Plan scope, Acceptance Criteria, implementation, and verification f
 
 # Planning Gate
 
-Follow `agent-task-board-intake` if the task for this merge has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
+Follow `agent-task-board-intake` if the task for this Issue has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
 
 Required conditions: P-01, P-02, P-03, P-04, P-05, P-06, P-07, P-08, P-09.
 

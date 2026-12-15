@@ -6,7 +6,7 @@ export const STAGE_DEFINITIONS = [
     { id: "IMPLEMENTING", name: "Implementing", purpose: "Complete the agreed implementation." },
     { id: "VERIFYING", name: "Verifying", purpose: "Verify that acceptance criteria and existing behavior are satisfied." },
     { id: "REVIEWING", name: "Reviewing", purpose: "Review the complete change for correctness and quality." },
-    { id: "APPROVAL", name: "Approval", purpose: "Await explicit human approval and PR merge status." },
+    { id: "APPROVAL", name: "Completion", purpose: "Await GitHub confirmation and remaining gate checks." },
     { id: "DONE", name: "Done", purpose: "The task is complete." },
 ];
 export const STAGES = STAGE_DEFINITIONS.map((stage) => stage.id);
@@ -135,17 +135,16 @@ const GATE_DEFINITIONS = [
     {
         id: "completion",
         name: "Completion Gate",
-        description: "Require explicit human approval and a merged target PR before completion.",
+        description: "Verify PR merge or, for work without a PR, Issue completion.",
         source: "APPROVAL",
         target: "DONE",
-        humanApprovalRequired: true,
+        humanApprovalRequired: false,
         conditions: [
             ["C-01", "Prior gates are complete", "MECHANICAL"],
             ["C-02", "Required Acceptance Criteria are achieved", "MECHANICAL"],
             ["C-03", "No unresolved blocker remains", "MECHANICAL"],
             ["C-04", "PR summary and verification are recorded", "AI"],
-            ["C-05", "Human final approval", "HUMAN"],
-            ["C-06", "Target PR is merged", "MECHANICAL"],
+            ["C-06", "GitHub confirms PR merge or Issue completion for work without a PR", "MECHANICAL"],
         ],
     },
 ];
@@ -163,17 +162,24 @@ function optionalText(value) {
     return typeof value === "string" ? value.trim() : "";
 }
 
-function optionalUrl(value) {
-    const text = optionalText(value);
-    if (!text) return "";
-    let url;
-    try {
-        url = new URL(text);
-    } catch {
-        throw new Error("URL must be a valid HTTPS URL");
-    }
+export function githubUrl(value, kind) {
+    const text = requireText(value, kind === "issues" ? "issueUrl" : "prUrl");
+    if (!URL.canParse(text)) throw new Error("URL must be a valid HTTPS URL");
+    const url = new URL(text);
     if (url.protocol !== "https:") throw new Error("URL must use HTTPS");
-    return url.toString();
+    const match = /^\/([\w-]+)\/([\w.-]+)\/(issues|pull)\/0*([1-9]\d*)\/?$/i.exec(url.pathname);
+    if (url.host !== "github.com" || url.username || url.password || match?.[3].toLowerCase() !== kind) {
+        throw new Error(`A valid GitHub ${kind === "issues" ? "issueUrl" : "prUrl"} is required`);
+    }
+    return `https://github.com/${match[1]}/${match[2]}/${kind}/${match[4]}`.toLowerCase();
+}
+
+function legacyIssueUrl(value) {
+    try {
+        return githubUrl(value, "issues");
+    } catch {
+        return "";
+    }
 }
 
 function instantiateGates() {
@@ -205,7 +211,7 @@ function cloneDefinitions(definitions) {
         version: definitions.version,
         commonDefinitionOfDone: clone(definitions.commonDefinitionOfDone),
         taskTypeDefinitionsOfDone: clone(definitions.taskTypeDefinitionsOfDone),
-        gates: clone(definitions.gates),
+        gates: mergeGateSnapshots(definitions.gates),
         stages: clone(STAGE_DEFINITIONS),
         statuses: clone(STATUSES),
     };
@@ -275,6 +281,7 @@ function mergeGateSnapshots(existingGates) {
         );
         const conditions = [];
         for (const existingCondition of Array.isArray(existingGate?.conditions) ? existingGate.conditions : []) {
+            if (existingCondition.id === "C-05") continue;
             if (defaultGate.conditions.some(([id]) => id === existingCondition.id)) continue;
             conditions.push({
                 id: existingCondition.id,
@@ -294,9 +301,9 @@ function mergeGateSnapshots(existingGates) {
             const existingCondition = existingConditions.get(id);
             conditions.push({
                 id,
-                text: existingCondition?.text || text,
-                required: existingCondition?.required ?? true,
-                evaluationMode: existingCondition?.evaluationMode || evaluationMode,
+                text: id === "C-06" ? text : existingCondition?.text || text,
+                required: id === "C-06" || (existingCondition?.required ?? true),
+                evaluationMode: id === "C-06" ? evaluationMode : existingCondition?.evaluationMode || evaluationMode,
                 evaluation: existingCondition?.evaluation || "PENDING",
                 evidence: optionalText(existingCondition?.evidence),
                 reason: optionalText(existingCondition?.reason),
@@ -309,13 +316,45 @@ function mergeGateSnapshots(existingGates) {
         return {
             id: defaultGate.id,
             name: existingGate?.name || defaultGate.name,
-            description: existingGate?.description || defaultGate.description,
+            description: defaultGate.id === "completion" ? defaultGate.description : existingGate?.description || defaultGate.description,
             source: defaultGate.source,
             target: defaultGate.target,
-            humanApprovalRequired: existingGate?.humanApprovalRequired ?? defaultGate.humanApprovalRequired,
+            humanApprovalRequired: defaultGate.humanApprovalRequired,
             conditions,
         };
     });
+}
+
+function invalidateFrom(task, stageId) {
+    const stageIndex = STAGES.indexOf(stageId);
+    for (const gate of task.gates) {
+        if (STAGES.indexOf(gate.source) >= stageIndex) {
+            for (const condition of gate.conditions) {
+                condition.evaluation = "PENDING";
+                condition.evidence = "";
+                condition.reason = "";
+                condition.evaluatedBy = "";
+                condition.evaluatedAt = "";
+            }
+        }
+    }
+    resetVerification(task);
+}
+
+function resetVerification(task) {
+    task.issuePoll = { known: false, completed: false };
+    task.prMerged = false;
+    task.prPoll = { known: false, merged: false };
+    task.completedAt = "";
+}
+
+function rejectPlan(task) {
+    invalidateFrom(task, "PLANNING");
+    task.stage = "PLANNING";
+    task.nextAction = "Revise the plan in light of the rejected decision.";
+    task.acceptanceCriteria = task.acceptanceCriteria.map((criterion) => ({
+        ...criterion, evaluation: "PENDING", result: "", evidence: "", evaluatedBy: "", evaluatedAt: "",
+    }));
 }
 
 function normalizeTask(task, definitions) {
@@ -346,12 +385,20 @@ function normalizeTask(task, definitions) {
     }
     task.changeRevision = task.changeRevision ?? 0;
     task.criteriaVersion = task.criteriaVersion ?? 1;
-    task.humanApproval = task.humanApproval ?? null;
-    task.prMerged = task.prMerged ?? false;
+    if (task.stage === "APPROVAL" && task.humanApproval?.decision === "REJECTED") {
+        rejectPlan(task);
+        task.status = statusAfterTaskChecks(task);
+    }
+    delete task.humanApproval;
+    task.issueUrl = legacyIssueUrl(task.issueUrl) || optionalText(task.issueUrl);
+    task.requiresPr = task.requiresPr !== false || Boolean(task.prUrl);
+    task.issuePoll ??= { known: false, completed: false };
+    task.prMerged = task.prPoll?.known === true && task.prPoll.merged === true && !task.prPoll.error;
     task.prPoll = {
         source: optionalText(task.prPoll?.source) || "not-started",
         checkedAt: optionalText(task.prPoll?.checkedAt),
-        merged: task.prPoll?.merged ?? task.prMerged ?? false,
+        known: task.prPoll?.known === true,
+        merged: task.prMerged,
         mergedAt: optionalText(task.prPoll?.mergedAt),
         mergeCommitSha: optionalText(task.prPoll?.mergeCommitSha),
         error: optionalText(task.prPoll?.error),
@@ -407,7 +454,7 @@ function summarize(task) {
     else if (reviewBlocking.length) attentionReason = reviewBlocking[0].description;
     else if (task.status === "UNKNOWN") attentionReason = "Execution state needs to be confirmed.";
     else if (task.status === "BLOCKED") attentionReason = "An unresolved blocker is stopping work.";
-    else if (task.stage === "APPROVAL") attentionReason = "Human final approval or PR merge status is required.";
+    else if (task.stage === "APPROVAL") attentionReason = "GitHub confirmation or remaining completion checks are pending.";
     return {
         ...task,
         gateSummary: gate ? {
@@ -506,12 +553,14 @@ function syncMechanicalCompletion(task) {
     }
 
     const c03 = conditionById.get("C-03");
-    const unresolvedBlockers = task.blockers.filter((blocker) => !blocker.resolvedAt);
-    c03.evaluation = unresolvedBlockers.length === 0 ? "PASSED" : "PENDING";
-    c03.evidence = unresolvedBlockers.length === 0 ? "No unresolved blocker remains." : "";
-    c03.reason = unresolvedBlockers.length === 0 ? "" : "An unresolved blocker remains.";
-    c03.evaluatedBy = unresolvedBlockers.length === 0 ? "system" : "";
-    c03.evaluatedAt = unresolvedBlockers.length === 0 ? now() : "";
+    const blocked = task.blockers.some((item) => !item.resolvedAt) ||
+        task.decisions.some((item) => item.status === "PENDING") ||
+        task.reviewFindings.some((item) => item.blocking && !item.resolvedAt);
+    c03.evaluation = blocked ? "PENDING" : "PASSED";
+    c03.evidence = blocked ? "" : "No unresolved blocker remains.";
+    c03.reason = blocked ? "An unresolved blocker, decision or blocking review finding remains." : "";
+    c03.evaluatedBy = blocked ? "" : "system";
+    c03.evaluatedAt = blocked ? "" : now();
 
     const c04 = conditionById.get("C-04");
     if (!optionalText(task.prUrl)) {
@@ -522,37 +571,17 @@ function syncMechanicalCompletion(task) {
         c04.evaluatedAt = now();
     }
 
-    const c05 = conditionById.get("C-05");
-    if (c05.evaluation === "PASSED" && task.humanApproval?.decision !== "APPROVED") {
-        c05.evaluation = "PENDING";
-        c05.evidence = "";
-        c05.reason = "Human final approval is not valid.";
-        c05.evaluatedBy = "";
-        c05.evaluatedAt = "";
-    }
-
     const c06 = conditionById.get("C-06");
-    if (!optionalText(task.prUrl)) {
-        c06.evaluation = "NOT_APPLICABLE";
-        c06.evidence = "";
-        c06.reason = "No target PR is linked.";
-        c06.evaluatedBy = "system";
-        c06.evaluatedAt = now();
-    } else if (task.prMerged || task.prPoll?.merged) {
-        c06.evaluation = "PASSED";
-        c06.evidence = task.prPoll?.mergeCommitSha
-            ? `Merged commit ${task.prPoll.mergeCommitSha}.`
-            : "Target PR merge status is confirmed.";
-        c06.reason = "";
-        c06.evaluatedBy = "system";
-        c06.evaluatedAt = now();
-    } else if (c06.evaluation !== "PASSED") {
-        c06.evaluation = "PENDING";
-        c06.evidence = "";
-        c06.reason = "Target PR merge status is not confirmed.";
-        c06.evaluatedBy = "";
-        c06.evaluatedAt = "";
-    }
+    const issue = legacyIssueUrl(task.issueUrl);
+    const verified = issue && (task.requiresPr
+        ? task.prUrl && task.prMerged
+        : !task.prUrl && task.issuePoll.known && task.issuePoll.completed && !task.issuePoll.error);
+    c06.evaluation = verified ? "PASSED" : "PENDING";
+    c06.evidence = verified ? (task.requiresPr ? `Merged: ${task.prUrl}` : `Completed: ${issue}`) : "";
+    c06.reason = verified ? "" : !issue ? "Link a GitHub Issue."
+        : task.requiresPr ? "Target PR merge is unconfirmed." : "Issue completion is unconfirmed.";
+    c06.evaluatedBy = verified ? "system" : "";
+    c06.evaluatedAt = verified ? (task.requiresPr ? task.prPoll : task.issuePoll).checkedAt : "";
 }
 
 function tryAutoComplete(task) {
@@ -560,7 +589,6 @@ function tryAutoComplete(task) {
     syncMechanicalCompletion(task);
     const completion = task.gates.find((gate) => gate.id === "completion");
     if (!completion || !gateIsPassed(task, completion)) return false;
-    if (task.humanApproval?.decision !== "APPROVED") return false;
     task.stage = "DONE";
     task.status = "IDLE";
     task.completedAt = task.completedAt || now();
@@ -624,6 +652,7 @@ export function createTaskStore(databasePath) {
     }
 
     function saveTask(task, actor, action, detail = {}) {
+        if (action !== "transition_rejected" && tryAutoComplete(task)) detail = { ...detail, autoCompleted: true };
         task.updatedAt = now();
         task.lastActivityAt = task.updatedAt;
         db.prepare("UPDATE tasks SET stage = ?, status = ?, updated_at = ?, data = ? WHERE id = ?")
@@ -675,8 +704,27 @@ export function createTaskStore(databasePath) {
         }
     }
 
+    function uniqueIssueUrl(value, task = null) {
+        const issueUrl = githubUrl(value, "issues");
+        const current = legacyIssueUrl(task?.issueUrl);
+        if (current && current !== issueUrl) throw new Error("A task cannot change its Issue");
+        for (const row of db.prepare("SELECT id, json_extract(data, '$.issueUrl') AS url FROM tasks").iterate()) {
+            if (row.id !== task?.id && legacyIssueUrl(row.url) === issueUrl) {
+                throw new Error(`Issue ${issueUrl} already has task ${row.id}`);
+            }
+        }
+        return issueUrl;
+    }
+
     function createTask(input, actor = "agent", sessionId = "") {
-        return transaction(() => {
+        return createTasks([input], actor, sessionId)[0];
+    }
+
+    function createTasks(inputs, actor = "agent", sessionId = "") {
+        if (!Array.isArray(inputs) || !inputs.length) throw new Error("A non-empty array of tasks is required");
+        return transaction(() => inputs.map((input) => {
+            if ("requiresPr" in input && typeof input.requiresPr !== "boolean") throw new Error("requiresPr must be boolean");
+            if (input.requiresPr === false && optionalText(input.prUrl)) throw new Error("A task with requiresPr=false cannot link a PR");
             const definitions = getDefinitions();
             const createdAt = now();
             const taskType = optionalText(input.taskType) || "Feature";
@@ -693,8 +741,10 @@ export function createTaskStore(databasePath) {
                 taskType,
                 repository: optionalText(input.repository),
                 branch: optionalText(input.branch),
-                issueUrl: optionalUrl(input.issueUrl),
-                prUrl: optionalUrl(input.prUrl),
+                issueUrl: uniqueIssueUrl(input.issueUrl),
+                requiresPr: input.requiresPr !== false,
+                issuePoll: { known: false, completed: false },
+                prUrl: optionalText(input.prUrl) ? githubUrl(input.prUrl, "pull") : "",
                 prMerged: false,
                 prPoll: { source: "not-started", checkedAt: "", merged: false, mergedAt: "", mergeCommitSha: "", error: "" },
                 prSummary: optionalText(input.prSummary),
@@ -718,13 +768,12 @@ export function createTaskStore(databasePath) {
                 commonDefinitionOfDone: clone(definitions.commonDefinitionOfDone),
                 taskTypeDefinitionOfDone: clone(definitions.taskTypeDefinitionsOfDone[taskType] || []),
                 definitionVersion: definitions.version,
-                gates: clone(definitions.gates),
+                gates: mergeGateSnapshots(definitions.gates),
                 blockers: [],
                 decisions: [],
                 instructions: [],
                 reviewFindings: [],
                 agreedChanges: [],
-                humanApproval: null,
                 completedAt: "",
                 archived: false,
                 archivedAt: "",
@@ -741,7 +790,7 @@ export function createTaskStore(databasePath) {
             db.prepare("INSERT INTO history (task_id, at, actor, action, detail) VALUES (?, ?, ?, ?, ?)")
                 .run(task.id, createdAt, actor, "created", JSON.stringify({ definitionVersion: task.definitionVersion }));
             return summarize(task);
-        });
+        }));
     }
 
     function listTasks() {
@@ -769,6 +818,7 @@ export function createTaskStore(databasePath) {
     function updateTask(taskId, changes, actor = "agent") {
         return transaction(() => {
             const task = getTaskOrThrow(taskId);
+            if ("requiresPr" in changes && changes.requiresPr !== task.requiresPr) throw new Error("requiresPr cannot change after creation");
             if ("acceptanceCriteria" in changes) {
                 throw new Error("Acceptance Criteria must be changed with updateAcceptanceCriteria");
             }
@@ -785,24 +835,10 @@ export function createTaskStore(databasePath) {
                 "status", "prSummary", "verificationSummary",
             ]) {
                 if (!(field in changes)) continue;
-                if (field === "issueUrl" || field === "prUrl") {
-                    const nextUrl = optionalUrl(changes[field]);
-                    if (field === "prUrl" && nextUrl !== task.prUrl) {
-                        task.prUrl = nextUrl;
-                        task.prMerged = false;
-                        task.prPoll = { source: "not-started", checkedAt: "", merged: false, mergedAt: "", mergeCommitSha: "", error: "" };
-                        const c06 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-06");
-                        if (c06) {
-                            c06.evaluation = "PENDING";
-                            c06.evidence = "";
-                            c06.reason = "";
-                            c06.evaluatedBy = "";
-                            c06.evaluatedAt = "";
-                        }
-                        task.humanApproval = null;
-                    } else if (field === "issueUrl") {
-                        task.issueUrl = nextUrl;
-                    }
+                if (field === "issueUrl") {
+                    task.issueUrl = uniqueIssueUrl(changes.issueUrl, task);
+                } else if (field === "prUrl") {
+                    setPr(task, changes.prUrl);
                 } else if (field === "status") {
                     if (!STATUSES.includes(changes[field])) throw new Error(`Invalid status "${changes[field]}"`);
                     task.status = changes[field];
@@ -902,14 +938,9 @@ export function createTaskStore(databasePath) {
             });
             task.stage = "PLANNING";
             task.status = "RUNNING";
-            task.humanApproval = null;
+            invalidateFrom(task, "PLANNING");
             for (const gate of task.gates) {
                 for (const condition of gate.conditions) {
-                    condition.evaluation = "PENDING";
-                    condition.evidence = "";
-                    condition.reason = "";
-                    condition.evaluatedBy = "";
-                    condition.evaluatedAt = "";
                     condition.criteriaVersion = task.criteriaVersion;
                 }
             }
@@ -935,21 +966,9 @@ export function createTaskStore(databasePath) {
             }
             if (targetIndex < currentIndex) {
                 if (!reason.trim()) throw new Error("A reason is required when returning to an earlier stage");
+                invalidateFrom(task, target);
                 task.stage = target;
                 task.status = target === "APPROVAL" ? "WAITING_FOR_USER" : "RUNNING";
-                for (const gate of task.gates) {
-                    const gateIndex = STAGES.indexOf(gate.source);
-                    if (gateIndex >= targetIndex) {
-                        for (const condition of gate.conditions) {
-                            if (gate.id === "completion" && condition.id === "C-06" && (!task.prUrl)) continue;
-                            condition.evaluation = "PENDING";
-                            condition.evidence = "";
-                            condition.reason = "";
-                            condition.evaluatedBy = "";
-                            condition.evaluatedAt = "";
-                        }
-                    }
-                }
                 if (targetIndex <= STAGES.indexOf("VERIFYING")) {
                     task.acceptanceCriteria = task.acceptanceCriteria.map((criterion) => ({
                         ...criterion,
@@ -960,7 +979,6 @@ export function createTaskStore(databasePath) {
                         evaluatedAt: "",
                     }));
                 }
-                if (targetIndex >= STAGES.indexOf("APPROVAL")) task.humanApproval = null;
                 syncMechanicalCompletion(task);
                 saveTask(task, actor, "transitioned", { from: STAGE_DEFINITIONS[currentIndex].id, to: target, reason, returnToStage: true });
                 return { accepted: true, task: summarize(task), unmet: [] };
@@ -981,23 +999,6 @@ export function createTaskStore(databasePath) {
         });
     }
 
-    function invalidateFrom(task, stageId) {
-        const stageIndex = STAGES.indexOf(stageId);
-        for (const gate of task.gates) {
-            if (STAGES.indexOf(gate.source) >= stageIndex) {
-                for (const condition of gate.conditions) {
-                    condition.evaluation = "PENDING";
-                    condition.evidence = "";
-                    condition.reason = "";
-                    condition.evaluatedBy = "";
-                    condition.evaluatedAt = "";
-                }
-            }
-        }
-        task.humanApproval = null;
-        task.completedAt = "";
-    }
-
     function recordChange(taskId, description, actor = "agent") {
         return transaction(() => {
             const task = getTaskOrThrow(taskId);
@@ -1010,22 +1011,7 @@ export function createTaskStore(databasePath) {
                 evaluatedBy: "",
                 evaluatedAt: "",
             }));
-            for (const gate of task.gates) {
-                const gateIndex = STAGES.indexOf(gate.source);
-                if (gateIndex >= STAGES.indexOf("VERIFYING")) {
-                    for (const condition of gate.conditions) {
-                        condition.evaluation = "PENDING";
-                        condition.evidence = "";
-                        condition.reason = "";
-                        condition.evaluatedBy = "";
-                        condition.evaluatedAt = "";
-                    }
-                }
-            }
-            task.humanApproval = null;
-            task.prMerged = false;
-            task.prPoll = { source: "not-started", checkedAt: "", merged: false, mergedAt: "", mergeCommitSha: "", error: "" };
-            task.completedAt = "";
+            invalidateFrom(task, "VERIFYING");
             if (STAGES.indexOf(task.stage) >= STAGES.indexOf("VERIFYING")) {
                 task.stage = "VERIFYING";
                 task.status = "RUNNING";
@@ -1157,30 +1143,24 @@ export function createTaskStore(databasePath) {
         return markSessionStatus(sessionId, status, actor);
     }
 
+    function setPr(task, value) {
+        const prUrl = optionalText(value) ? githubUrl(value, "pull") : "";
+        if (task.prUrl === prUrl) return;
+        if (!task.requiresPr) throw new Error("A task with requiresPr=false cannot link a PR");
+        if (task.stage === "DONE") throw new Error("Reopen the task before changing its PR");
+        task.prUrl = prUrl;
+        task.prMerged = false;
+        task.prPoll = { known: false, merged: false };
+        Object.assign(getCondition(task, "C-04").condition, {
+            evaluation: "PENDING", evidence: "", reason: "", evaluatedBy: "", evaluatedAt: "",
+        });
+        syncMechanicalCompletion(task);
+    }
+
     function linkPr(taskId, prUrl, actor = "human") {
         return transaction(() => {
             const task = getTaskOrThrow(taskId);
-            task.prUrl = optionalUrl(prUrl);
-            task.prMerged = false;
-            task.prPoll = { source: "not-started", checkedAt: "", merged: false, mergedAt: "", mergeCommitSha: "", error: "" };
-            const c04 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-04");
-            if (c04) {
-                c04.evaluation = "PENDING";
-                c04.evidence = "";
-                c04.reason = "";
-                c04.evaluatedBy = "";
-                c04.evaluatedAt = "";
-            }
-            const c06 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-06");
-            if (c06) {
-                c06.evaluation = "PENDING";
-                c06.evidence = "";
-                c06.reason = "";
-                c06.evaluatedBy = "";
-                c06.evaluatedAt = "";
-            }
-            task.humanApproval = null;
-            syncMechanicalCompletion(task);
+            setPr(task, prUrl);
             saveTask(task, actor, "pr_linked", { prUrl: task.prUrl });
             return summarize(task);
         });
@@ -1189,7 +1169,7 @@ export function createTaskStore(databasePath) {
     function linkIssue(taskId, issueUrl, actor = "human") {
         return transaction(() => {
             const task = getTaskOrThrow(taskId);
-            task.issueUrl = optionalUrl(issueUrl);
+            task.issueUrl = uniqueIssueUrl(issueUrl, task);
             saveTask(task, actor, "issue_linked", { issueUrl: task.issueUrl });
             return summarize(task);
         });
@@ -1262,123 +1242,64 @@ export function createTaskStore(databasePath) {
             const task = getTaskOrThrow(taskId);
             const decision = task.decisions.find((item) => item.id === decisionId);
             if (!decision) throw new Error(`Decision "${decisionId}" was not found`);
+            if (decision.status !== "PENDING") throw new Error("Decision already resolved");
+            if (typeof approved !== "boolean") throw new Error("A boolean decision is required");
             decision.status = "RESOLVED";
             decision.approved = approved === true;
             decision.response = requireText(response, "decision response");
             decision.resolvedAt = now();
-            task.status = task.blockers.some((blocker) => !blocker.resolvedAt)
-                ? "BLOCKED"
-                : task.stage === "APPROVAL"
-                    ? "WAITING_FOR_USER"
-                    : "RUNNING";
+            if (!approved) rejectPlan(task);
+            task.status = statusAfterTaskChecks(task);
+            syncMechanicalCompletion(task);
             saveTask(task, actor, "decision_resolved", { decisionId, approved });
             return summarize(task);
         });
     }
 
-    function approveCompletion(taskId, response = "", actor = "human") {
-        if (actor !== "human") throw new Error("Human final approval cannot be recorded by an agent");
+    function syncGitHubStatus(taskId, poll, actor, isPr) {
+        if (actor !== "system") throw new Error("GitHub verification requires a system check");
         return transaction(() => {
             const task = getTaskOrThrow(taskId);
-            if (task.stage !== "APPROVAL") throw new Error("Human approval is only available in APPROVAL");
-            const c05 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-05");
-            if (!c05) throw new Error("Completion Gate C-05 was not found");
-            c05.evaluation = "PASSED";
-            c05.evidence = optionalText(response) || "Human final approval recorded.";
-            c05.reason = "";
-            c05.evaluatedBy = "human";
-            c05.evaluatedAt = now();
-            task.humanApproval = {
-                decision: "APPROVED",
-                response: optionalText(response),
-                approvedBy: "human",
-                approvedAt: now(),
+            if (task.requiresPr !== isPr) throw new Error("Unexpected GitHub verification mode");
+            const urlKey = isPr ? "prUrl" : "issueUrl";
+            const kind = isPr ? "pull" : "issues";
+            if (githubUrl(poll?.[urlKey], kind) !== githubUrl(task[urlKey], kind)) return summarize(task);
+            const key = isPr ? "prPoll" : "issuePoll";
+            const previous = task[key];
+            const known = poll.known === true && !poll.error;
+            const result = {
+                source: optionalText(poll.source) || "github",
+                checkedAt: optionalText(poll.checkedAt) || now(),
+                known,
+                error: optionalText(poll.error),
             };
-            syncMechanicalCompletion(task);
-            const completed = tryAutoComplete(task);
-            saveTask(task, actor, completed ? "human_approved_and_completed" : "human_approved", { response });
-            return summarize(task);
-        });
-    }
-
-    function rejectCompletion(taskId, response, actor = "human") {
-        if (actor !== "human") throw new Error("Human final rejection cannot be recorded by an agent");
-        return transaction(() => {
-            const task = getTaskOrThrow(taskId);
-            if (task.stage !== "APPROVAL") throw new Error("Human rejection is only available in APPROVAL");
-            const c05 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-05");
-            c05.evaluation = "FAILED";
-            c05.evidence = "";
-            c05.reason = requireText(response, "rejection response");
-            c05.evaluatedBy = "human";
-            c05.evaluatedAt = now();
-            task.humanApproval = {
-                decision: "REJECTED",
-                response: requireText(response, "rejection response"),
-                approvedBy: "human",
-                approvedAt: now(),
-            };
-            task.status = "WAITING_FOR_USER";
-            saveTask(task, actor, "human_rejected", { response });
-            return summarize(task);
-        });
-    }
-
-    function confirmPrMerged(taskId, evidence = "", actor = "human") {
-        if (actor !== "human") throw new Error("PR merge confirmation requires human confirmation");
-        return transaction(() => {
-            const task = getTaskOrThrow(taskId);
-            if (!optionalText(task.prUrl)) throw new Error("A target PR URL is required");
-            task.prMerged = true;
-            task.prPoll = {
-                source: "human-confirmation",
-                checkedAt: now(),
-                merged: true,
-                mergedAt: now(),
-                mergeCommitSha: "",
-                error: "",
-            };
-            const c06 = task.gates.find((gate) => gate.id === "completion")?.conditions.find((item) => item.id === "C-06");
-            c06.evaluation = "PASSED";
-            c06.evidence = optionalText(evidence) || "Human confirmed that the target PR is merged.";
-            c06.reason = "";
-            c06.evaluatedBy = "human";
-            c06.evaluatedAt = now();
-            syncMechanicalCompletion(task);
-            const completed = tryAutoComplete(task);
-            saveTask(task, actor, completed ? "pr_merge_confirmed_and_completed" : "pr_merge_confirmed", { evidence });
-            return summarize(task);
-        });
-    }
-
-    function syncPrStatus(taskId, prPoll, actor = "system") {
-        return transaction(() => {
-            const task = getTaskOrThrow(taskId);
-            const previousPoll = task.prPoll ? { ...task.prPoll } : null;
-            task.prPoll = {
-                source: optionalText(prPoll?.source) || "not-started",
-                checkedAt: optionalText(prPoll?.checkedAt) || now(),
-                merged: prPoll?.merged === true,
-                mergedAt: optionalText(prPoll?.mergedAt),
-                mergeCommitSha: optionalText(prPoll?.mergeCommitSha),
-                error: optionalText(prPoll?.error),
-            };
-            task.prMerged = prPoll?.merged === true;
-            const substantiveChange = !previousPoll ||
-                previousPoll.source !== task.prPoll.source ||
-                previousPoll.merged !== task.prPoll.merged ||
-                previousPoll.mergedAt !== task.prPoll.mergedAt ||
-                previousPoll.mergeCommitSha !== task.prPoll.mergeCommitSha ||
-                previousPoll.error !== task.prPoll.error;
-            syncMechanicalCompletion(task);
-            const completed = tryAutoComplete(task);
-            if (!substantiveChange && !completed) {
-                persistNormalizedTask(task);
-                return summarize(task);
+            if (isPr) {
+                result.merged = known && poll.merged === true;
+                result.mergedAt = optionalText(poll.mergedAt);
+                result.mergeCommitSha = optionalText(poll.mergeCommitSha);
+                task.prMerged = result.merged;
+            } else {
+                result.completed = known && poll.completed === true;
             }
-            saveTask(task, actor, completed ? "pr_status_synced_and_completed" : "pr_status_synced", task.prPoll);
+            task[key] = result;
+            syncMechanicalCompletion(task);
+            const completed = tryAutoComplete(task);
+            if (!completed && Object.keys(result).every((field) => field === "checkedAt" || previous[field] === result[field])) {
+                persistNormalizedTask(task);
+            } else {
+                const action = isPr ? "pr_status_synced" : "issue_status_synced";
+                saveTask(task, actor, completed ? action + "_and_completed" : action, result);
+            }
             return summarize(task);
         });
+    }
+
+    function syncIssueStatus(taskId, poll, actor = "system") {
+        return syncGitHubStatus(taskId, poll, actor, false);
+    }
+
+    function syncPrStatus(taskId, poll, actor = "system") {
+        return syncGitHubStatus(taskId, poll, actor, true);
     }
 
     function updateDefinitions(changes, actor = "human") {
@@ -1412,7 +1333,7 @@ export function createTaskStore(databasePath) {
             refreshStaleTasks();
             refreshArchiveTasks();
             return db.prepare("SELECT data FROM tasks ORDER BY updated_at DESC").all()
-                .map((row) => summarize(parse(row.data)))
+                .map((row) => summarize(normalizeTask(parse(row.data), getDefinitions())))
                 .filter((task) => task.archived);
         });
     }
@@ -1457,6 +1378,7 @@ export function createTaskStore(databasePath) {
 
     return {
         createTask,
+        createTasks,
         listTasks,
         getTask,
         updateTask,
@@ -1478,9 +1400,7 @@ export function createTaskStore(databasePath) {
         resolveReviewFinding,
         addDecision,
         resolveDecision,
-        approveCompletion,
-        rejectCompletion,
-        confirmPrMerged,
+        syncIssueStatus,
         syncPrStatus,
         updateDefinitions,
         getDefinitions,

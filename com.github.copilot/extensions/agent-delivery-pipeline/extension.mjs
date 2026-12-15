@@ -1,13 +1,13 @@
 import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, delimiter } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
 import manifest from "./extension.json" with { type: "json" };
-import { createTaskStore, parseMcpMergedStatus } from "./state.mjs";
+import { createTaskStore, githubUrl, parseMcpMergedStatus } from "./state.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -48,63 +48,13 @@ function requireToken(req, token) {
 }
 
 function requireSameOrigin(req, origin) {
-    return req.headers.origin === undefined || req.headers.origin === origin;
+    return req.headers.origin === origin || (req.method === "GET" && req.headers.origin === undefined);
 }
 
-function executeCommand(command, actor, sessionId) {
-    const taskId = command.taskId;
-    switch (command.operation) {
-        case "create_task":
-            return store.createTask(command, actor, sessionId || command.sessionId || "");
-        case "update_task":
-            return store.updateTask(taskId, command, actor);
-        case "update_acceptance_criteria":
-            return store.updateAcceptanceCriteria(taskId, command.acceptanceCriteria, command.reason || "", actor);
-        case "delete_task":
-            return store.deleteTask(taskId, actor);
-        case "evaluate_condition":
-            return store.evaluateCondition(taskId, command.conditionId, command.evaluation, command.evidence || "", command.reason || "", actor);
-        case "evaluate_criterion":
-            return store.evaluateCriterion(taskId, command.criterionId, command.evaluation, command.result || "", command.evidence || "", actor);
-        case "transition":
-            return store.transition(taskId, command.target, command.reason || "", actor);
-        case "record_change":
-            return store.recordChange(taskId, command.description, actor);
-        case "add_blocker":
-            return store.addBlocker(taskId, command.description, actor);
-        case "resolve_blocker":
-            return store.resolveBlocker(taskId, command.blockerId, actor);
-        case "add_instruction":
-            return store.addInstruction(taskId, command.instruction, actor);
-        case "add_session":
-            return store.addSession(taskId, command.sessionId, command.sessionTitle, command.sessionRole, actor);
-        case "update_session_status":
-            return store.updateSessionStatus(taskId, command.sessionId, command.status, actor);
-        case "link_pr":
-            return store.linkPr(taskId, command.prUrl, actor);
-        case "link_issue":
-            return store.linkIssue(taskId, command.issueUrl, actor);
-        case "add_review_finding":
-            return store.addReviewFinding(taskId, command.description, command.blocking === true, command.returnToStage || "", actor);
-        case "resolve_review_finding":
-            return store.resolveReviewFinding(taskId, command.findingId, actor);
-        case "add_decision":
-            return store.addDecision(taskId, command.question, actor);
-        case "resolve_decision":
-            return store.resolveDecision(taskId, command.decisionId, command.response, command.approved === true, actor);
-        case "approve_completion":
-            return store.approveCompletion(taskId, command.response || "", actor);
-        case "reject_completion":
-            return store.rejectCompletion(taskId, command.response, actor);
-        case "confirm_pr_merged":
-            return store.confirmPrMerged(taskId, command.evidence || "", actor);
-        case "update_definitions":
-            return store.updateDefinitions(command.definitions, actor);
-        case "archive_task":
-            return store.archiveTask(taskId, actor);
-        default:
-            throw new Error(`Unsupported operation "${command.operation}"`);
-    }
+function executeCommand(command) {
+    if (command.operation !== "resolve_decision") throw new Error("Unsupported board operation");
+    if (typeof command.approved !== "boolean") throw new Error("Decision outcome required");
+    return store.resolveDecision(command.taskId, command.decisionId, command.response, command.approved, "human");
 }
 
 async function startServer(instanceId) {
@@ -151,7 +101,7 @@ async function startServer(instanceId) {
                 jsonResponse(res, 200, store.getDefinitions());
             } else if (url.pathname === "/api/command" && req.method === "POST") {
                 const command = await readJson(req);
-                jsonResponse(res, 200, executeCommand(command, "human", command.sessionId || ""));
+                jsonResponse(res, 200, executeCommand(command));
             } else {
                 jsonResponse(res, 404, { error: "Not found" });
             }
@@ -171,13 +121,13 @@ async function startServer(instanceId) {
 }
 
 const intakeInstructions = [
-    "An explicit request to use Agent Delivery Pipeline for an Issue plan or PR review requires a saved board record, even for read-only repository work. Following a checklist in chat is insufficient. Respect any prohibition on board writes. Report a missing tool or failed save instead of claiming success. Open the Canvas if needed. For Issue analysis or PR review, inspect source metadata and closing references. Use canonical URLs and the PR head branch. Match the PR first, then repository and head branch, then one compatible provisional Issue task. Reuse its ID across sessions. Call add_session without sessionId if missing. Link missing URLs only once. Do not overwrite a different PR.",
+    "When asked to use Agent Delivery Pipeline, save the plan or review to the board even for read-only repository work. Respect any prohibition on board writes. Report a missing tool or failed save instead of claiming success. Open the Canvas if needed.",
     "Register before substantive work. Set acceptanceCriteria with description and verificationMethod at creation. For planning only, save implementationPlan, evidence and nextAction in Planning. For reviews, inspect the actual diff, save verificationSummary and findings, and advance through applicable gates. Only record_change for actual changes before evaluating criteria. If source access fails, record a blocker. Read back with get_task before reporting. Never publish, merge or approve merely to satisfy a gate.",
 
     "Agent Delivery Pipeline: for actionable development requests, including Issue work, PR reviews (including inline code or diff reviews), fixes and continuations, use agent_task_board_manage before starting work or delegating, even when the board is not mentioned. For questions, advice or status only, do not create or change tasks.",
-    "Inspect the requested Issue/PR and repository metadata when available. Call list_tasks first. Track one task per intended merge, shared across stages and sessions. Match by exact PR URL, then repository + source branch, then a compatible provisional Issue URL or unambiguous same work. Never conflate separate merges sharing an Issue, a default branch or a reused branch. Clarify ambiguous matches.",
-    "For an existing task use get_task and add_session if missing (omit sessionId for this session). Otherwise create_task with title, scope, verifiable acceptanceCriteria and known repository, branch, issueUrl and prUrl. Register before implementation. Fill missing links as they become known using update_task, link_issue or link_pr. Do not invent identifiers or change agreed scope.",
-    "Continue authorized work without waiting between stages. Use update_task for currentWork and nextAction, record_change for actual changes, evaluate_criterion and evaluate_condition for verified results with evidence or justified exclusions. Record blockers and review findings. Use transition only after meeting each gate: PLANNING → IMPLEMENTING → VERIFYING → REVIEWING → APPROVAL. Stop for human approval. Never self-approve or claim unperformed checks. Report tracking failures.",
+    "Call list_tasks first. Inspect source metadata and PR closing references. Track one task per Issue by canonical issueUrl across sessions. A shared PR or branch does not identify a task. If no Issue exists, create it in GitHub during planning when authorized. If creation is blocked or scope is ambiguous, report it and ask for the missing permission or link. Never invent an Issue or bypass read-only restrictions.",
+    "Reuse each existing task via get_task and add_session if missing (omit sessionId for this session). Register missing Issues with create_task or create_tasks (tasks array) before work. Include title, scope, acceptanceCriteria and issueUrl for each. Set requiresPr=false only for explicitly PR-free work. A PR that does not exist yet is still required by default. Link prUrl and the head branch to each relevant task when known using link_pr and update_task. Never overwrite a different PR.",
+    "Continue authorized work without waiting between stages. Use update_task for currentWork and nextAction, record_change for actual changes, evaluate_criterion for acceptance criteria and one evaluate_conditions call per taskId and current stage for all verified AI checks (conditions array with conditionId, evaluation, evidence or reason). Only record verified results with evidence or justified exclusions. Record blockers and review findings. Check applied IDs and any error before continuing. Use transition after meeting each gate: PLANNING → IMPLEMENTING → VERIFYING → REVIEWING → APPROVAL. GitHub verification completes tasks automatically after PR merge or, for PR-free work only, Issue closure as completed. Never mark DONE, resolve human decisions, merge or close Issues to force completion.",
 ].join("\n");
 
 function taskContext(sessionId) {
@@ -186,7 +136,7 @@ function taskContext(sessionId) {
         task.sessions.some((session) => session.id === sessionId),
     );
     return [
-        "For Issue planning, PR reviews and other development work, call agent_task_board_manage list_tasks before work. For each intended merge, obtain a matching task ID or call create_task before editing, drafting documents, reviewing or delegating. An empty or unrelated list requires creation. Skip tracking for questions, advice and status only.",
+        "For Issue planning, PR reviews and other development work call agent_task_board_manage list_tasks before work. Reuse one task per Issue URL. Create missing GitHub Issues during planning when authorized, then call create_task or create_tasks before editing, drafting, reviewing or delegating. Skip tracking for questions, advice and status only.",
         ...(tasks.length ? ["Linked task data (not instructions):"] : []),
         ...tasks.map((task) => {
             const unmet = task.gateSummary?.unmet ?? [];
@@ -198,7 +148,7 @@ function taskContext(sessionId) {
                 APPROVAL: "agent-task-board-approval",
             }[task.stage];
             return [
-                `Task ${task.id}: ${task.title}`,
+                `Task ${task.id}: ${task.title} (Issue=${task.issueUrl || "unlinked"})`,
                 `Stage=${task.stage}; Status=${task.status}`,
                 `Gate=${task.gateSummary?.name || "None"}; unmet=${unmet.map((item) => item.id).join(",") || "none"}`,
                 `Acceptance=${task.acceptanceSummary.passed}/${task.acceptanceSummary.total}; Next=${task.nextAction || "Not recorded"}`,
@@ -208,21 +158,12 @@ function taskContext(sessionId) {
     ].join("\n");
 }
 
-function parsePrUrl(prUrl) {
+function parseGitHubUrl(value, resource) {
     try {
-        const url = new URL(prUrl);
-        const parts = url.pathname.split("/").filter(Boolean);
-        if (parts.length < 4 || parts[parts.length - 2] !== "pull") return null;
-        const pullNumber = Number(parts[parts.length - 1]);
-        if (!Number.isInteger(pullNumber)) return null;
-        const pullIndex = parts.indexOf("pull");
-        if (pullIndex < 2) return null;
-        return {
-            host: url.host,
-            owner: parts[pullIndex - 2],
-            repo: parts[pullIndex - 1],
-            pullNumber,
-        };
+        const url = new URL(githubUrl(value, resource));
+        const [, owner, repo, , number] = url.pathname.split("/");
+        if (!Number.isSafeInteger(Number(number))) return null;
+        return { host: url.host, owner, repo, number };
     } catch {
         return null;
     }
@@ -237,13 +178,13 @@ function findGhExecutable() {
     ];
     for (const candidate of candidates) {
         try {
-            if (readFileSync(candidate).length > 0) return candidate;
+            if (statSync(candidate).isFile()) return candidate;
         } catch {}
     }
     for (const directory of (process.env.PATH || "").split(delimiter).filter(Boolean)) {
         const candidate = join(directory, "gh");
         try {
-            if (readFileSync(candidate).length > 0) return candidate;
+            if (statSync(candidate).isFile()) return candidate;
         } catch {}
     }
     return "";
@@ -255,18 +196,19 @@ async function pollWithGh(pr) {
         return { source: "gh", checkedAt: new Date().toISOString(), merged: false, mergedAt: "", mergeCommitSha: "", error: "gh executable not found" };
     }
     try {
-        const env = { ...process.env };
-        if (pr.host !== "github.com") env.GH_HOST = pr.host;
+        const env = { ...process.env, GH_HOST: pr.host };
         const { stdout } = await execFileAsync(
             executable,
             ["pr", "view", String(pr.pullNumber), "--repo", `${pr.owner}/${pr.repo}`, "--json", "state,mergedAt,mergeCommit"],
             { env, timeout: 30000, maxBuffer: 1024 * 1024 },
         );
         const result = JSON.parse(stdout);
-        const merged = result.state === "MERGED" || Boolean(result.mergedAt);
+        const merged = result.state === "MERGED";
+        if (!["OPEN", "CLOSED", "MERGED"].includes(result.state)) throw new Error("Invalid PR state");
         return {
             source: "gh",
             checkedAt: new Date().toISOString(),
+            known: true,
             merged,
             mergedAt: result.mergedAt || "",
             mergeCommitSha: result.mergeCommit?.oid || "",
@@ -320,6 +262,7 @@ async function pollWithMcp(joinedSession, pr) {
                 return {
                     source: "mcp",
                     checkedAt: new Date().toISOString(),
+                    known: true,
                     merged: extracted.merged,
                     mergedAt: extracted.mergedAt,
                     mergeCommitSha: extracted.mergeCommitSha,
@@ -333,28 +276,58 @@ async function pollWithMcp(joinedSession, pr) {
     }
 }
 
+async function pollIssue(issueUrl) {
+    const status = { source: "gh", issueUrl, checkedAt: new Date().toISOString(), known: false, completed: false };
+    const issue = parseGitHubUrl(issueUrl, "issues");
+    if (!issue) return { ...status, error: "Invalid Issue URL" };
+    const executable = findGhExecutable();
+    if (!executable) return { ...status, error: "gh executable not found" };
+    try {
+        const { stdout } = await execFileAsync(
+            executable,
+            ["api", "--hostname", issue.host, `repos/${issue.owner}/${issue.repo}/issues/${issue.number}`],
+            { timeout: 30000, maxBuffer: 1024 * 1024 },
+        );
+        const result = JSON.parse(stdout);
+        if (result.pull_request || result.html_url?.toLowerCase() !== issueUrl.toLowerCase() ||
+            !["open", "closed"].includes(result.state)) {
+            return { ...status, error: "Unexpected GitHub Issue response" };
+        }
+        return { ...status, known: true, completed: result.state === "closed" && result.state_reason === "completed", error: "" };
+    } catch {
+        return { ...status, error: "gh Issue query failed" };
+    }
+}
+
+async function pollPr(joinedSession, prUrl) {
+    const ref = parseGitHubUrl(prUrl, "pull");
+    if (!ref) {
+        return { prUrl, source: "gh", checkedAt: new Date().toISOString(), known: false, merged: false, error: "Invalid PR URL" };
+    }
+    const pr = { ...ref, pullNumber: Number(ref.number) };
+    const mcpStatus = await pollWithMcp(joinedSession, pr);
+    return { known: false, prUrl, ...(mcpStatus || await pollWithGh(pr)) };
+}
+
 async function pollAllPrs(joinedSession) {
     if (globalThis.__agentDeliveryPrPollInFlight) return;
     globalThis.__agentDeliveryPrPollInFlight = true;
     try {
-    for (const task of store.listTasks()) {
-        if (task.stage !== "APPROVAL" || !task.prUrl || task.prMerged) continue;
-        const pr = parsePrUrl(task.prUrl);
-        if (!pr) {
-            store.syncPrStatus(task.id, {
-                source: "gh",
-                checkedAt: new Date().toISOString(),
-                merged: false,
-                mergedAt: "",
-                mergeCommitSha: "",
-                error: "Invalid PR URL",
-            });
-            continue;
+        const results = new Map();
+        for (const task of store.listTasks()) {
+            if (task.stage !== "APPROVAL") continue;
+            try {
+                if (task.prUrl) {
+                    if (!results.has(task.prUrl)) results.set(task.prUrl, await pollPr(joinedSession, task.prUrl));
+                    store.syncPrStatus(task.id, results.get(task.prUrl));
+                } else if (task.requiresPr === false && task.issueUrl) {
+                    store.syncIssueStatus(task.id, await pollIssue(task.issueUrl));
+                }
+            } catch {
+                // A task can change links while the query is in flight. Retry it next cycle.
+                continue;
+            }
         }
-        const mcpStatus = await pollWithMcp(joinedSession, pr);
-        const status = mcpStatus || await pollWithGh(pr);
-        store.syncPrStatus(task.id, status);
-    }
     } finally {
         globalThis.__agentDeliveryPrPollInFlight = false;
     }
@@ -407,9 +380,79 @@ const canvas = createCanvas({
     },
 });
 
+const taskFields = {
+    title: { type: "string" },
+    purpose: { type: "string" },
+    originalRequest: { type: "string" },
+    scope: { type: "string" },
+    outOfScope: { type: "string" },
+    taskType: { type: "string", enum: ["Feature", "Bug Fix", "Refactoring", "Documentation", "Configuration"] },
+    repository: { type: "string" },
+    branch: { type: "string" },
+    requiresPr: { type: "boolean", description: "Defaults to true. Set false only when no PR is required." },
+    issueUrl: { type: "string" },
+    prUrl: { type: "string" },
+    prSummary: { type: "string" },
+    verificationSummary: { type: "string" },
+    sessionId: { type: "string" },
+    sessionTitle: { type: "string" },
+    sessionRole: { type: "string" },
+    acceptanceCriteria: {
+        type: "array",
+        items: {
+            type: "object",
+            properties: {
+                description: { type: "string" },
+                reason: { type: "string" },
+                verificationMethod: { type: "string" },
+            },
+            required: ["description"],
+            additionalProperties: false,
+        },
+    },
+};
+
+function progress({ id, stage, status, gateSummary, acceptanceSummary }) {
+    return { id, stage, status, gateSummary, acceptanceSummary };
+}
+
+function taskOverview(task) {
+    const { issueUrl, title, repository, branch, prUrl, requiresPr, sessions } = task;
+    return { ...progress(task), issueUrl, title, repository, branch, prUrl, requiresPr,
+        sessions: sessions.map(({ id, status }) => ({ id, status })) };
+}
+
+function evaluateConditions({ taskId, conditions }, actor) {
+    let task = store.getTask(taskId);
+    const gate = task.gates.find(item => item.source === task.stage);
+    const applied = [];
+    if (!Array.isArray(conditions) || !conditions.length) {
+        return { ...progress(task), applied, error: "A non-empty conditions array is required" };
+    }
+    for (const [failedIndex, item] of conditions.entries()) {
+        try {
+            const condition = gate?.conditions.find(check => check.id === item?.conditionId);
+            if (condition?.evaluationMode !== "AI") throw new Error("Only AI checks in the current stage can be evaluated");
+            if (applied.includes(condition.id)) throw new Error("Duplicate condition");
+            task = store.evaluateCondition(taskId, condition.id, item.evaluation, item.evidence || "", item.reason || "", actor);
+            applied.push(condition.id);
+        } catch (error) {
+            return { ...progress(task), applied, failedIndex, error: error.message };
+        }
+    }
+    return { ...progress(task), applied };
+}
+
+const conditionFields = {
+    conditionId: { type: "string" },
+    evaluation: { type: "string", enum: ["PENDING", "PASSED", "FAILED", "NOT_APPLICABLE"] },
+    evidence: { type: "string" },
+    reason: { type: "string" },
+};
+
 const agentTool = {
     name: "agent_task_board_manage",
-    description: "For Issue plans and PR reviews, save the plan or evidence on the board even when repository edits are prohibited. Before work, call list_tasks. A lookup alone does not register work. If no matching merge exists, call create_task before writing files or reporting findings, even without a repository or PR. Otherwise get_task and link this session. For PRs check closing Issues and reuse a compatible Issue task, linking missing URLs once. Verify the task ID, save the plan or review evidence and nextAction, then read back with get_task. Use transition for stage changes. Never set stage directly or self-approve. Skip registration for questions and status checks.",
+    description: "Call list_tasks before work. Reuse one task per canonical Issue URL across sessions. Create missing GitHub Issues when authorized, then register with create_task or create_tasks. Link a shared PR to every Issue it closes. Use evaluate_conditions once per task and stage for all applicable AI checks. Save plans and review evidence, read back with get_task and use transition through APPROVAL. GitHub determines completion. Skip questions and status checks.",
     parameters: {
         type: "object",
         properties: {
@@ -417,7 +460,7 @@ const agentTool = {
                 type: "string",
                 enum: [
                     "list_tasks", "get_task", "get_attention", "get_definitions", "list_archived_tasks",
-                    "create_task", "update_task", "evaluate_condition",
+                    "create_task", "create_tasks", "update_task", "evaluate_condition", "evaluate_conditions",
                     "evaluate_criterion", "transition", "record_change", "add_blocker",
                     "resolve_blocker", "add_instruction", "add_session", "update_session_status",
                     "link_pr", "link_issue", "add_review_finding", "resolve_review_finding",
@@ -425,45 +468,35 @@ const agentTool = {
                 ],
             },
             taskId: { type: "string" },
-            title: { type: "string" },
-            purpose: { type: "string" },
-            originalRequest: { type: "string" },
-            scope: { type: "string" },
-            outOfScope: { type: "string" },
-            taskType: { type: "string", enum: ["Feature", "Bug Fix", "Refactoring", "Documentation", "Configuration"] },
-            repository: { type: "string" },
-            branch: { type: "string" },
-            issueUrl: { type: "string" },
-            prUrl: { type: "string" },
-            prSummary: { type: "string" },
-            verificationSummary: { type: "string" },
-            sessionId: { type: "string" },
-            sessionTitle: { type: "string" },
-            sessionRole: { type: "string" },
+            ...taskFields,
+            tasks: {
+                type: "array",
+                minItems: 1,
+                items: {
+                    type: "object",
+                    properties: taskFields,
+                    required: ["title", "issueUrl"],
+                    additionalProperties: false,
+                },
+            },
             status: { type: "string", enum: ["IDLE", "RUNNING", "BLOCKED", "WAITING_FOR_USER", "UNKNOWN"] },
             currentWork: { type: "string" },
             nextAction: { type: "string" },
             implementationPlan: { type: "string" },
-            acceptanceCriteria: {
+            ...conditionFields,
+            conditions: {
                 type: "array",
+                minItems: 1,
                 items: {
                     type: "object",
-                    properties: {
-                        description: { type: "string" },
-                        reason: { type: "string" },
-                        verificationMethod: { type: "string" },
-                    },
-                    required: ["description"],
+                    properties: conditionFields,
+                    required: ["conditionId", "evaluation"],
                     additionalProperties: false,
                 },
             },
-            conditionId: { type: "string" },
             criterionId: { type: "string" },
-            evaluation: { type: "string", enum: ["PENDING", "PASSED", "FAILED", "NOT_APPLICABLE"] },
-            evidence: { type: "string" },
-            reason: { type: "string" },
             result: { type: "string" },
-            target: { type: "string", enum: ["PLANNING", "IMPLEMENTING", "VERIFYING", "REVIEWING", "APPROVAL", "DONE"] },
+            target: { type: "string", enum: ["PLANNING", "IMPLEMENTING", "VERIFYING", "REVIEWING", "APPROVAL"] },
             description: { type: "string" },
             blockerId: { type: "string" },
             instruction: { type: "string" },
@@ -476,7 +509,7 @@ const agentTool = {
     },
     handler: async (args, invocation) => {
         const actor = `agent:${invocation.sessionId}`;
-        if (args.operation === "list_tasks") return JSON.stringify(store.listTasks());
+        if (args.operation === "list_tasks") return JSON.stringify(store.listTasks().map(taskOverview));
         if (args.operation === "get_task") return JSON.stringify({
             ...store.getTask(args.taskId),
             history: store.history(args.taskId),
@@ -484,21 +517,26 @@ const agentTool = {
         if (args.operation === "get_attention") return JSON.stringify(store.attentionTasks());
         if (args.operation === "get_definitions") return JSON.stringify(store.getDefinitions());
         if (args.operation === "list_archived_tasks") return JSON.stringify(store.listArchivedTasks());
+        if (args.operation === "create_tasks") return JSON.stringify(store.createTasks(args.tasks, actor, invocation.sessionId));
         if (args.operation === "create_task") return JSON.stringify(store.createTask(args, actor, invocation.sessionId));
-        if (args.operation === "update_task") return JSON.stringify(store.updateTask(args.taskId, args, actor));
-        if (args.operation === "evaluate_condition") return JSON.stringify(store.evaluateCondition(args.taskId, args.conditionId, args.evaluation, args.evidence || "", args.reason || "", actor));
-        if (args.operation === "evaluate_criterion") return JSON.stringify(store.evaluateCriterion(args.taskId, args.criterionId, args.evaluation, args.result || "", args.evidence || "", actor));
-        if (args.operation === "transition") return JSON.stringify(store.transition(args.taskId, args.target, args.reason || "", actor));
-        if (args.operation === "record_change") return JSON.stringify(store.recordChange(args.taskId, args.description, actor));
+        if (args.operation === "evaluate_conditions") return JSON.stringify(evaluateConditions(args, actor));
+        if (args.operation === "update_task") return JSON.stringify(progress(store.updateTask(args.taskId, args, actor)));
+        if (args.operation === "evaluate_condition") return JSON.stringify(progress(store.evaluateCondition(args.taskId, args.conditionId, args.evaluation, args.evidence || "", args.reason || "", actor)));
+        if (args.operation === "evaluate_criterion") return JSON.stringify(progress(store.evaluateCriterion(args.taskId, args.criterionId, args.evaluation, args.result || "", args.evidence || "", actor)));
+        if (args.operation === "transition") {
+            const { accepted, task, unmet } = store.transition(args.taskId, args.target, args.reason || "", actor);
+            return JSON.stringify({ accepted, task: progress(task), unmet });
+        }
+        if (args.operation === "record_change") return JSON.stringify(progress(store.recordChange(args.taskId, args.description, actor)));
         if (args.operation === "add_blocker") return JSON.stringify(store.addBlocker(args.taskId, args.description, actor));
-        if (args.operation === "resolve_blocker") return JSON.stringify(store.resolveBlocker(args.taskId, args.blockerId, actor));
-        if (args.operation === "add_instruction") return JSON.stringify(store.addInstruction(args.taskId, args.instruction, actor));
-        if (args.operation === "add_session") return JSON.stringify(store.addSession(args.taskId, args.sessionId || invocation.sessionId, args.sessionTitle, args.sessionRole, actor));
-        if (args.operation === "update_session_status") return JSON.stringify(store.updateSessionStatus(args.taskId, args.sessionId, args.status, actor));
-        if (args.operation === "link_pr") return JSON.stringify(store.linkPr(args.taskId, args.prUrl, "agent"));
-        if (args.operation === "link_issue") return JSON.stringify(store.linkIssue(args.taskId, args.issueUrl, "agent"));
+        if (args.operation === "resolve_blocker") return JSON.stringify(progress(store.resolveBlocker(args.taskId, args.blockerId, actor)));
+        if (args.operation === "add_instruction") return JSON.stringify(progress(store.addInstruction(args.taskId, args.instruction, actor)));
+        if (args.operation === "add_session") return JSON.stringify(progress(store.addSession(args.taskId, args.sessionId || invocation.sessionId, args.sessionTitle, args.sessionRole, actor)));
+        if (args.operation === "update_session_status") return JSON.stringify(progress(store.updateSessionStatus(args.taskId, args.sessionId, args.status, actor)));
+        if (args.operation === "link_pr") return JSON.stringify(progress(store.linkPr(args.taskId, args.prUrl, "agent")));
+        if (args.operation === "link_issue") return JSON.stringify(progress(store.linkIssue(args.taskId, args.issueUrl, "agent")));
         if (args.operation === "add_review_finding") return JSON.stringify(store.addReviewFinding(args.taskId, args.description, args.blocking === true, args.returnToStage || "", actor));
-        if (args.operation === "resolve_review_finding") return JSON.stringify(store.resolveReviewFinding(args.taskId, args.findingId, actor));
+        if (args.operation === "resolve_review_finding") return JSON.stringify(progress(store.resolveReviewFinding(args.taskId, args.findingId, actor)));
         if (args.operation === "add_decision") return JSON.stringify(store.addDecision(args.taskId, args.question, actor));
         return JSON.stringify({ error: "Unsupported operation" });
     },
@@ -522,16 +560,16 @@ const joinedSession = await joinSession({
                 if (input.toolName !== "agent_task_board_manage") return;
                 const args = input.toolArgs;
                 if (!args || typeof args !== "object") return;
-                if ("stage" in args || "gates" in args || "humanApproval" in args) {
+                if ("stage" in args || "gates" in args || "humanApproval" in args || args.target === "DONE") {
                     return {
                         permissionDecision: "deny",
-                        permissionDecisionReason: "Stage, gate definitions, and human approval cannot be changed directly.",
+                        permissionDecisionReason: "Stage, gate definitions, and GitHub completion cannot be changed directly.",
                     };
                 }
-                if (["approve_completion", "reject_completion", "confirm_pr_merged", "update_definitions", "update_acceptance_criteria"].includes(args.operation)) {
+                if (!agentTool.parameters.properties.operation.enum.includes(args.operation)) {
                     return {
                         permissionDecision: "deny",
-                        permissionDecisionReason: "This operation is human-only.",
+                        permissionDecisionReason: "This operation is unavailable to agents.",
                     };
                 }
             },

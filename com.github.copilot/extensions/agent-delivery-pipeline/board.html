@@ -158,7 +158,7 @@ button[data-archived-task]:hover{background:var(--hover)}
     ["IMPLEMENTING", "Implementing"],
     ["VERIFYING", "Verifying"],
     ["REVIEWING", "Reviewing"],
-    ["APPROVAL", "Approval"],
+    ["APPROVAL", "Completion"],
     ["DONE", "Done"],
   ];
   const app = document.querySelector(".app");
@@ -194,7 +194,9 @@ button[data-archived-task]:hover{background:var(--hover)}
     return stageOrder.find((entry) => entry[0] === stage)?.[1] || stage;
   }
 
-  function statusName(status) {
+  function statusName(task) {
+    const status = task.status;
+    if (task.stage === "APPROVAL" && status === "WAITING_FOR_USER" && !task.decisions?.some(item => item.status === "PENDING")) return "Completion pending";
     if (status === "RUNNING") return "Running";
     if (status === "BLOCKED") return "Blocked";
     if (status === "WAITING_FOR_USER") return "Waiting for user";
@@ -232,6 +234,7 @@ button[data-archived-task]:hover{background:var(--hover)}
   }
 
   function prLink(task) {
+    if (task.requiresPr === false) return "<span>No PR required</span>";
     if (!task.prUrl) return '<span>PR not created</span>';
     const number = prNumber(task);
     return `<a class="ref-link" href="${esc(task.prUrl)}" target="_blank" rel="noreferrer" aria-label="Open pull request" title="Open pull request">${svg("pull")}${number ? `PR #${esc(number)}` : "Pull request"}</a>`;
@@ -250,7 +253,7 @@ button[data-archived-task]:hover{background:var(--hover)}
 
   function statusMarkup(task) {
     const icon = task.stage === "DONE" ? "done" : statusIcon(task.status);
-    const label = task.stage === "DONE" ? "Done" : statusName(task.status);
+    const label = task.stage === "DONE" ? "Done" : statusName(task);
     return `<span class="status ${icon}">${svg(icon)}${esc(label)}</span>`;
   }
 
@@ -286,7 +289,7 @@ button[data-archived-task]:hover{background:var(--hover)}
   }
 
   async function refresh() {
-    const detailSnapshot = state.selected ? captureDetailDraft() : null;
+
     try {
       const [nextTasks, nextDefinitions] = await Promise.all([
         api("/api/board"),
@@ -298,7 +301,7 @@ button[data-archived-task]:hover{background:var(--hover)}
       renderBoard();
       if (state.selected) {
         const task = tasks.find((item) => item.id === state.selected);
-        if (task) await renderDetail(task, true, detailSnapshot);
+        if (task) await renderDetail(task, true);
         else showBoard(false);
       }
     } catch (error) {
@@ -311,7 +314,7 @@ button[data-archived-task]:hover{background:var(--hover)}
   function card(task) {
     return `
       <div class="task-item">
-        <button class="task ${isAttention(task) ? "attention" : ""}" data-task="${esc(task.id)}" aria-controls="detail" aria-pressed="${task.id === state.selected}" aria-label="${esc(task.title)}, ${esc(statusName(task.status))}">
+        <button class="task ${isAttention(task) ? "attention" : ""}" data-task="${esc(task.id)}" aria-controls="detail" aria-pressed="${task.id === state.selected}" aria-label="${esc(task.title)}, ${esc(statusName(task))}">
           <span class="task-head">
             <span class="task-name">${esc(task.title)}</span>
             <span class="task-ref" title="${esc(task.repository || "Repository not linked")}">${esc(task.repository || "Repository not linked")}</span>
@@ -420,13 +423,16 @@ button[data-archived-task]:hover{background:var(--hover)}
     `;
   }
 
-  async function renderDetail(task, preserveScroll = false, snapshot = null) {
+  async function renderDetail(task, preserveScroll = false) {
     state.selected = task.id;
     historyRows = await api(`/api/history?taskId=${encodeURIComponent(task.id)}`);
+    if (state.selected !== task.id) return;
+    if (preserveScroll && detail.querySelector("form:focus-within,form[aria-busy=true],form [role=alert]:not(:empty)")) return;
+    const snapshot = preserveScroll ? captureDetailDraft() : null;
     const gate = (task.gates || []).find((item) => item.source === task.stage) || null;
     const attentionBlock = isAttention(task) ? `
       <div class="attention-block">
-        <div class="attention-title">${svg(task.status === "BLOCKED" ? "blocked" : "waiting")}${task.status === "BLOCKED" ? "Blocked" : "Human decision required"}</div>
+        <div class="attention-title">${svg(task.status === "BLOCKED" ? "blocked" : "waiting")}${task.status === "BLOCKED" ? "Blocked" : task.decisions?.some(item => item.status === "PENDING") ? "Human decision required" : "Checks pending"}</div>
         <p>${esc(task.attentionReason || task.nextAction || "Action required.")}</p>
         ${task.nextAction && task.nextAction !== task.attentionReason ? `<div class="next"><strong>Next action</strong>${esc(task.nextAction)}</div>` : ""}
       </div>
@@ -459,6 +465,17 @@ button[data-archived-task]:hover{background:var(--hover)}
       <div class="item-row">
         <div class="item-row-head"><b>${esc(decision.status)}</b></div>
         <div>${esc(decision.question)}</div>
+        ${decision.status === "PENDING" ? `
+          <form data-decision="${esc(decision.id)}" data-task="${esc(task.id)}">
+            <label class="form-label" for="answer-${esc(decision.id)}">Your response</label>
+            <textarea id="answer-${esc(decision.id)}" required></textarea>
+            <div class="button-row">
+              <button type="submit" class="quiet" value="reject">Request changes</button>
+              <button type="submit" class="primary" value="approve">Approve</button>
+            </div>
+            <div role="alert" class="error"></div>
+          </form>` : `<div class="note">${decision.approved ? "Approved" : "Changes requested"} · ${esc(decision.response)}</div>`}
+
       </div>
     `).join("") || '<div class="note">No decisions</div>';
     const linkedSessions = task.sessions?.length
@@ -501,6 +518,7 @@ button[data-archived-task]:hover{background:var(--hover)}
           <div class="item-row"><b>Implementation plan</b><div class="note">${esc(task.implementationPlan || "Not recorded")}</div></div>
           <div class="item-row"><b>Branch</b><div class="note">${esc(task.branch || "Not linked")}</div></div>
           <div class="item-row"><b>Issue</b><div class="note">${task.issueUrl ? `<a href="${esc(task.issueUrl)}" target="_blank" rel="noreferrer">${esc(task.issueUrl)}</a>` : "Not linked"}</div></div>
+          <div class="item-row"><b>Completion</b><div class="note">${task.requiresPr === false ? "Issue closed as completed" : "Pull request merged"}</div></div>
           <div class="item-row"><b>PR summary</b><div class="note">${esc(task.prSummary || "Not recorded")}</div></div>
           <div class="item-row"><b>Verification summary</b><div class="note">${esc(task.verificationSummary || "Not recorded")}</div></div>
         </div>
@@ -655,6 +673,32 @@ button[data-archived-task]:hover{background:var(--hover)}
 
   detail.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const form = event.target;
+    if (!form.dataset.decision || !event.submitter || form.hasAttribute("aria-busy")) return;
+    const answer = form.querySelector("textarea");
+    const error = form.querySelector("[role=alert]");
+    if (!answer.value.trim()) {
+      error.textContent = "Enter a response.";
+      answer.focus();
+      return;
+    }
+    form.setAttribute("aria-busy", "true");
+    answer.readOnly = true;
+    const buttons = form.querySelectorAll("button");
+    buttons.forEach(button => button.disabled = true);
+    try {
+      await api("/api/command", {
+        operation: "resolve_decision", taskId: form.dataset.task, decisionId: form.dataset.decision,
+        response: answer.value.trim(), approved: event.submitter.value === "approve",
+      });
+      form.replaceWith("Response recorded");
+      await refresh();
+    } catch (failure) {
+      error.textContent = failure.message;
+      form.removeAttribute("aria-busy");
+      answer.readOnly = false;
+      buttons.forEach(button => button.disabled = false);
+    }
   });
 
   document.addEventListener("keydown", (event) => {

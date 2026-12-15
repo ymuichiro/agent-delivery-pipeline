@@ -5,7 +5,7 @@ description: Review the complete change and distinguish blocking findings from o
 
 # Review Gate
 
-Follow `agent-task-board-intake` if the task for this merge has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
+Follow `agent-task-board-intake` if the task for this Issue has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
 
 Required conditions: R-01, R-02, R-03, R-04, R-05, R-06, R-07, R-08.
 

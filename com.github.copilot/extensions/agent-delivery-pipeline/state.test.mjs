@@ -14,13 +14,18 @@ function temporaryStore(t) {
     return { store, databasePath: join(directory, "tasks.sqlite") };
 }
 
-function createTask(store, title = "Test task") {
+let issueNumber = 0;
+const prUrl = "https://github.com/owner/repo/pull/123";
+
+function createTask(store, title = "Test task", options = {}) {
     return store.createTask({
         title,
         purpose: "Verify the task state manager",
         scope: "State manager behavior",
         taskType: "Feature",
         repository: "owner/repo",
+        issueUrl: `https://github.com/owner/repo/issues/${++issueNumber}`,
+        ...options,
         acceptanceCriteria: [{
             description: "The state transition is enforced",
             reason: "Required by the formal specification",
@@ -58,10 +63,10 @@ test("global task store creates, updates, and deletes tasks", (t) => {
     assert.equal(store.listTasks().length, 0);
 });
 
-test("five gates contain all 37 formal conditions", (t) => {
+test("five gates contain all 36 formal conditions", (t) => {
     const { store } = temporaryStore(t);
     const task = createTask(store);
-    assert.deepEqual(task.gates.map((gate) => gate.conditions.length), [9, 7, 7, 8, 6]);
+    assert.deepEqual(task.gates.map((gate) => gate.conditions.length), [9, 7, 7, 8, 5]);
     assert.deepEqual(task.gates.map((gate) => gate.id), ["planning", "implementation", "verification", "review", "completion"]);
 });
 
@@ -172,91 +177,129 @@ test("NOT_APPLICABLE requires a reason", (t) => {
     assert.throws(() => store.evaluateCondition(task.id, "P-04", "NOT_APPLICABLE", "", "", "agent:test"), /requires a reason/i);
 });
 
-test("agent cannot evaluate human C-05", (t) => {
+function prepareCompletion(store, task) {
+    for (const [gate, target] of [
+        ["planning", "IMPLEMENTING"], ["implementation", "VERIFYING"],
+        ["verification", "REVIEWING"], ["review", "APPROVAL"],
+    ]) {
+        passGate(store, task.id, gate);
+        assert.equal(store.transition(task.id, target, "", "agent:test").accepted, true);
+    }
+    store.evaluateCriterion(task.id, task.acceptanceCriteria[0].id, "PASSED", "Passed", "Evidence", "agent:test");
+    if (task.prUrl) store.evaluateCondition(task.id, "C-04", "PASSED", "PR summary and verification recorded", "", "agent:test");
+}
+
+function merge(store, task) {
+    return store.syncPrStatus(task.id, { source: "gh", known: true, merged: true, prUrl: task.prUrl });
+}
+
+function completeIssue(store, task) {
+    return store.syncIssueStatus(task.id, { source: "gh", known: true, completed: true, issueUrl: task.issueUrl });
+}
+
+test("Issue identity is required and a batch cannot partially register duplicate Issues", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    assert.throws(() => store.evaluateCondition(task.id, "C-05", "PASSED", "AI evidence", "", "agent:test"), /human approval/i);
+    const first = { title: "First", issueUrl: "https://github.com/owner/repo/issues/1" };
+    const second = { title: "Second", issueUrl: "https://github.com/owner/repo/issues/2" };
+    for (const issueUrl of ["", prUrl, "https://example.com/owner/repo/issues/2"]) {
+        assert.throws(() => store.createTask({ title: "Invalid", issueUrl }, "agent:test"));
+    }
+    assert.throws(() => store.createTasks([first, { ...first, issueUrl: "https://github.com/OWNER/Repo/issues/1/" }], "agent:test"));
+    assert.equal(store.listTasks().length, 0);
+    const original = store.createTask(first, "agent:test");
+    assert.throws(() => store.createTasks([second, first], "agent:test"));
+    assert.throws(() => store.linkIssue(original.id, second.issueUrl, "agent:test"));
+    assert.throws(() => store.updateTask(original.id, { issueUrl: second.issueUrl }, "agent:test"));
+    assert.deepEqual(store.listTasks().map(task => task.issueUrl), [first.issueUrl]);
 });
 
-test("human approval and no-PR C-06 N/A can complete a task", (t) => {
+test("C-05 is removed and C-06 cannot be self-certified or skipped", (t) => {
     const { store } = temporaryStore(t);
     const task = createTask(store);
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const criterion = store.getTask(task.id).acceptanceCriteria[0];
-    store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-    const completion = store.approveCompletion(task.id, "Human approved", "human");
-    assert.equal(completion.stage, "DONE");
+    assert.equal(task.requiresPr, true);
+    assert.throws(() => completeIssue(store, task), /mode/i);
+    assert.ok(task.gates.at(-1).conditions.every(condition => condition.id !== "C-05"));
+    assert.throws(() => store.evaluateCondition(task.id, "C-05", "PASSED", "Evidence", "", "agent:test"));
+    for (const evaluation of ["PASSED", "NOT_APPLICABLE"]) {
+        assert.throws(() => store.evaluateCondition(task.id, "C-06", evaluation, "Evidence", "Skip", "agent:test"));
+    }
+    prepareCompletion(store, task);
+    assert.equal(store.transition(task.id, "DONE", "", "agent:test").accepted, false);
 });
 
-test("human rejection keeps task in APPROVAL", (t) => {
+test("an explicit no-PR task needs verified Issue completion", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const result = store.rejectCompletion(task.id, "Changes are insufficient", "human");
-    assert.equal(result.stage, "APPROVAL");
-    assert.equal(result.status, "WAITING_FOR_USER");
+    const task = createTask(store, "Investigation", { requiresPr: false });
+    prepareCompletion(store, task);
+    for (const [known, completed] of [[false, true], [true, false]]) {
+        store.syncIssueStatus(task.id, { source: "gh", issueUrl: task.issueUrl, known, completed });
+        assert.equal(store.transition(task.id, "DONE", "", "agent:test").accepted, false);
+    }
+    assert.equal(completeIssue(store, task).stage, "DONE");
 });
 
-test("linked PR merge confirmation sets C-06 and enables completion", (t) => {
+test("one merged PR completes each ready Issue independently, respecting open decisions", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    store.linkPr(task.id, "https://github.com/owner/repo/pull/123", "human");
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const criterion = store.getTask(task.id).acceptanceCriteria[0];
-    store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-    store.evaluateCondition(task.id, "C-04", "PASSED", "PR summary and verification recorded", "", "agent:test");
-    store.approveCompletion(task.id, "Human approved", "human");
-    const result = store.confirmPrMerged(task.id, "Merged on GitHub", "human");
-    assert.equal(result.prMerged, true);
-    assert.equal(result.gates.find((gate) => gate.id === "completion").conditions.find((condition) => condition.id === "C-06").evaluation, "PASSED");
+    const first = createTask(store, "First", { prUrl });
+    const second = createTask(store, "Second", { prUrl });
+    prepareCompletion(store, first);
+    prepareCompletion(store, second);
+    const pending = store.addDecision(second.id, "Which behavior?", "agent:test");
+    const decisionId = pending.decisions[0].id;
+    assert.equal(merge(store, first).stage, "DONE");
+    assert.equal(merge(store, second).stage, "APPROVAL");
+    assert.throws(() => store.resolveDecision(second.id, decisionId, "OK", true, "agent:test"));
+    store.resolveDecision(second.id, decisionId, "Keep behavior", true, "human");
+    assert.equal(merge(store, second).stage, "DONE");
 });
 
-test("mechanical PR status sync records C-06 and can complete", (t) => {
+test("rejecting a decision invalidates the plan and blocks stale approval", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    store.linkPr(task.id, "https://github.com/owner/repo/pull/123", "human");
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const criterion = store.getTask(task.id).acceptanceCriteria[0];
-    store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-    store.evaluateCondition(task.id, "C-04", "PASSED", "PR summary and verification recorded", "", "agent:test");
-    store.approveCompletion(task.id, "Human approved", "human");
-    const result = store.syncPrStatus(task.id, {
-        source: "gh",
-        checkedAt: "2026-12-12T12:00:00.000Z",
-        merged: true,
-        mergedAt: "2026-12-12T12:00:00.000Z",
-        mergeCommitSha: "abc123",
-        error: "",
-    });
-    assert.equal(result.stage, "DONE");
+    const task = createTask(store, "Pending", { requiresPr: false });
+    prepareCompletion(store, task);
+    const [decision] = store.addDecision(task.id, "Use this proposal?", "agent:test").decisions;
+    assert.equal(completeIssue(store, task).stage, "APPROVAL");
+    const rejected = store.resolveDecision(task.id, decision.id, "Revise the proposal", false, "human");
+    assert.equal(rejected.stage, "PLANNING");
+    assert.equal(rejected.acceptanceCriteria[0].evaluation, "PENDING");
+    assert.throws(() => store.resolveDecision(task.id, decision.id, "Override", true, "human"), /already resolved/i);
+});
+
+function simulateLegacyTask(databasePath, task, decision) {
+    const db = new DatabaseSync(databasePath);
+    const legacy = JSON.parse(db.prepare("SELECT data FROM tasks WHERE id = ?").get(task.id).data);
+    delete legacy.issueUrl;
+    delete legacy.requiresPr;
+    legacy.humanApproval = { decision };
+    legacy.gates.at(-1).conditions.push({ id: "C-05", evaluation: decision === "APPROVED" ? "PASSED" : "FAILED", required: true });
+    db.prepare("UPDATE tasks SET data = ? WHERE id = ?").run(JSON.stringify(legacy), task.id);
+    db.close();
+}
+
+test("legacy rejected work returns to planning while finished work stays done", (t) => {
+    const { store, databasePath } = temporaryStore(t);
+    const rejected = createTask(store, "Rejected", { prUrl });
+    const done = createTask(store, "Done", { prUrl });
+    prepareCompletion(store, rejected);
+    prepareCompletion(store, done);
+    assert.equal(merge(store, done).stage, "DONE");
+    simulateLegacyTask(databasePath, rejected, "REJECTED");
+    simulateLegacyTask(databasePath, done, "APPROVED");
+    assert.equal(store.getTask(rejected.id).stage, "PLANNING");
+    assert.equal(store.getTask(done.id).stage, "DONE");
+});
+
+test("legacy unlinked tasks drop C-05 and need a real Issue before completion", (t) => {
+    const { store, databasePath } = temporaryStore(t);
+    const task = createTask(store, "Legacy", { prUrl });
+    prepareCompletion(store, task);
+    simulateLegacyTask(databasePath, task, "APPROVED");
+    const restored = store.getTask(task.id);
+    assert.equal(restored.requiresPr, true);
+    assert.ok(restored.gates.at(-1).conditions.every(condition => condition.id !== "C-05"));
+    assert.equal(merge(store, restored).stage, "APPROVAL");
+    store.linkIssue(task.id, task.issueUrl, "agent:test");
+    assert.equal(merge(store, task).stage, "DONE");
 });
 
 test("Definition update creates a new version without changing existing task snapshots", (t) => {
@@ -310,18 +353,19 @@ test("board keeps uniform task-card padding", () => {
     assert.ok(!html.includes(".has-detail .task{padding:10px"));
 });
 
-test("board is read-only without task creation, approval, or operation forms", () => {
+test("board exposes decision resolution without manual completion or merge overrides", () => {
     const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
     assert.ok(!html.includes('data-action="new-task"'));
     assert.ok(!html.includes('id="approval-form"'));
     assert.ok(!html.includes('id="merge-form"'));
     assert.ok(!html.includes("<h2>Actions</h2>"));
-    assert.ok(!html.includes("decision-resolve-form"));
+    assert.ok(html.includes('<form data-decision='));
+    assert.ok(html.includes('operation: "resolve_decision"'));
     assert.ok(!html.includes("edit-task-form"));
     assert.ok(!html.includes("acceptance-edit-form"));
     assert.ok(!html.includes("archive-task"));
     assert.ok(!html.includes("delete-task"));
-    assert.ok(!html.includes("<form"));
+    assert.equal(html.match(/<form /g).length, 1);
     assert.ok(html.includes('data-action="definitions"'));
     assert.ok(html.includes('data-action="archived-view"'));
 });
@@ -332,28 +376,14 @@ test("only DONE tasks can be archived", (t) => {
     assert.throws(() => store.archiveTask(task.id, "human"), /Only DONE tasks/i);
 });
 
-test("record_change invalidates C-05 and C-06 after human completion", (t) => {
+test("record_change invalidates C-06 after a merge", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    store.linkPr(task.id, "https://github.com/owner/repo/pull/123", "human");
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const criterion = store.getTask(task.id).acceptanceCriteria[0];
-    store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-    store.evaluateCondition(task.id, "C-04", "PASSED", "Evidence", "", "agent:test");
-    store.approveCompletion(task.id, "Human approved", "human");
-    store.confirmPrMerged(task.id, "Merged", "human");
-    const changed = store.recordChange(task.id, "Post-approval code changed", "agent:test");
-    const completion = changed.gates.find((gate) => gate.id === "completion");
-    assert.equal(changed.humanApproval, null);
-    assert.equal(completion.conditions.find((condition) => condition.id === "C-05").evaluation, "PENDING");
-    assert.equal(completion.conditions.find((condition) => condition.id === "C-06").evaluation, "PENDING");
+    const task = createTask(store, "Merged", { prUrl });
+    prepareCompletion(store, task);
+    assert.equal(merge(store, task).stage, "DONE");
+    const changed = store.recordChange(task.id, "Post-merge code changed", "agent:test");
+    const completion = changed.gates.find(gate => gate.id === "completion");
+    assert.equal(completion.conditions.find(condition => condition.id === "C-06").evaluation, "PENDING");
 });
 
 test("new definition conditions are retained while existing snapshots stay stable", (t) => {
@@ -454,18 +484,9 @@ test("MCP parser distinguishes open and merged nested results", () => {
 
 test("manual archive excludes task from board and includes it in archive view", (t) => {
     const { store } = temporaryStore(t);
-    const task = createTask(store);
-    passGate(store, task.id, "planning");
-    store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-    passGate(store, task.id, "implementation");
-    store.transition(task.id, "VERIFYING", "", "agent:test");
-    passGate(store, task.id, "verification");
-    store.transition(task.id, "REVIEWING", "", "agent:test");
-    passGate(store, task.id, "review");
-    store.transition(task.id, "APPROVAL", "", "agent:test");
-    const criterion = store.getTask(task.id).acceptanceCriteria[0];
-    store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-    store.approveCompletion(task.id, "Human approved", "human");
+    const task = createTask(store, "Archive", { requiresPr: false });
+    prepareCompletion(store, task);
+    assert.equal(completeIssue(store, task).stage, "DONE");
     store.archiveTask(task.id, "human");
     assert.equal(store.listTasks().some((item) => item.id === task.id), false);
     assert.equal(store.listArchivedTasks().some((item) => item.id === task.id), true);
@@ -558,37 +579,19 @@ test("blocking review findings cannot advance a task past its current stage", (t
     assert.equal(result.stage, "IMPLEMENTING");
 });
 
-test("relinking a PR invalidates final approval and prevents completion until reapproved", (t) => {
+test("relinking a PR prevents stale merge evidence from completing work", (t) => {
     const { store } = temporaryStore(t);
     for (const method of ["linkPr", "updateTask"]) {
-        const task = createTask(store, method);
-        store.linkPr(task.id, "https://github.com/owner/repo/pull/123", "human");
-        passGate(store, task.id, "planning");
-        store.transition(task.id, "IMPLEMENTING", "", "agent:test");
-        passGate(store, task.id, "implementation");
-        store.transition(task.id, "VERIFYING", "", "agent:test");
-        passGate(store, task.id, "verification");
-        store.transition(task.id, "REVIEWING", "", "agent:test");
-        passGate(store, task.id, "review");
-        store.transition(task.id, "APPROVAL", "", "agent:test");
-        const criterion = store.getTask(task.id).acceptanceCriteria[0];
-        store.evaluateCriterion(task.id, criterion.id, "PASSED", "Passed", "Evidence", "agent:test");
-        store.evaluateCondition(task.id, "C-04", "PASSED", "PR summary and verification recorded", "", "agent:test");
-        assert.equal(store.approveCompletion(task.id, "Human approved", "human").stage, "APPROVAL");
-
-        const prUrl = "https://github.com/owner/repo/pull/456";
+        const task = createTask(store, method, { prUrl });
+        prepareCompletion(store, task);
+        const replacement = "https://github.com/owner/repo/pull/456";
         const changed = method === "linkPr"
-            ? store.linkPr(task.id, prUrl, "human")
-            : store.updateTask(task.id, { prUrl }, "human");
-        assert.equal(changed.humanApproval, null);
-        const c05 = changed.gates.find((gate) => gate.id === "completion").conditions.find((condition) => condition.id === "C-05");
-        assert.equal(c05.evaluation, "PENDING");
+            ? store.linkPr(task.id, replacement, "agent:test")
+            : store.updateTask(task.id, { prUrl: replacement }, "agent:test");
         store.evaluateCondition(task.id, "C-04", "PASSED", "PR summary and verification recorded", "", "agent:test");
-        assert.equal(store.syncPrStatus(task.id, { source: "gh", merged: true }).stage, "APPROVAL");
-        const result = store.transition(task.id, "DONE", "", "agent:test");
-        assert.equal(result.accepted, false);
-        assert.ok(result.unmet.some((condition) => condition.id === "C-05"));
-        assert.equal(store.approveCompletion(task.id, "New PR approved", "human").stage, "DONE");
+        assert.equal(merge(store, task).stage, "APPROVAL");
+        assert.equal(store.getTask(task.id).stage, "APPROVAL");
+        assert.equal(merge(store, changed).stage, "DONE");
     }
 });
 

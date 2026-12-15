@@ -5,7 +5,7 @@ description: Implement only the agreed scope and record changes for a linked tas
 
 # Implementation Gate
 
-Follow `agent-task-board-intake` if the task for this merge has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
+Follow `agent-task-board-intake` if the task for this Issue has not been identified. Use `agent_task_board_manage` to read that task before work. Keep its ID across stages and sessions.
 
 Required conditions: I-01, I-02, I-03, I-04, I-05, I-06, I-07.
 
