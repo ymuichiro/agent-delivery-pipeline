@@ -5,14 +5,14 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { controlAttributes, decisionCommand, decisionNoticeFor, latestRequest, saveDecision } from "./board-client.mjs";
 import { renderBoardHtml } from "./board-server.mjs";
-import { buttonProps, fieldProps, statusProps } from "./vendor/notelligent-ui/notelligent-ui.mjs";
+import { buttonProps, fieldProps, filterButtonProps, statusProps } from "./vendor/notelligent-ui/notelligent-ui.mjs";
 
 test("the board embeds the fixed stylesheet and module exactly without loading external script", () => {
     const vendor = new URL("./vendor/notelligent-ui/", import.meta.url);
     const expected = {
-        "notelligent-ui.css": "ef9fa4b4432746f317f1d80790f96ee2ca129596045962efe54ade5a07593630",
-        "notelligent-ui.mjs": "a89f73bb61699f232a456b44500ce5358d116ba909838f7b41fc40ec671a4034",
-        "notelligent-ui.d.mts": "385c889b9c14496b78066033ed0f146f986f8443edf7dfbe962c853929448911",
+        "notelligent-ui.css": "dd13c4405c16759e841fbad1cf3a59777637712078229dabd25ec8e42a42e3e7",
+        "notelligent-ui.mjs": "5acdcc067f99fa20cf9074db3fc34b554fedfa8dbda3a09c23a2f6b8eaeb4b08",
+        "notelligent-ui.d.mts": "7ffa18a9d859dcc4c4494ac883d575c6792a795f69cc2623ea2dcf313f47c1f5",
     };
     const html = renderBoardHtml("synthetic-token");
     for (const [name, hash] of Object.entries(expected)) {
@@ -35,6 +35,13 @@ test("shared attributes are serialized safely, with native type and label relati
     assert.match(button, /nui-button--primary/);
     assert.doesNotMatch(button, /disabled|onclick="bad/);
     assert.match(button, /&quot;/);
+    const filter = (pressed) => controlAttributes(filterButtonProps({ pressed, size: "compact", className: 'tab" onclick="bad' }));
+    assert.match(filter(true), /nui-filter-button/);
+    assert.match(filter(true), /type="button"/);
+    assert.match(filter(true), /aria-pressed="true"/);
+    assert.match(filter(false), /aria-pressed="false"/);
+    assert.match(filter(false), /&quot;/);
+    assert.doesNotMatch(filter(false), /onclick="bad/);
     const field = fieldProps({ id: "answer-sample", required: true, error: true });
     assert.match(controlAttributes(field.label), /for="answer-sample"/);
     assert.match(controlAttributes(field.control), /aria-describedby="answer-sample-error"/);

@@ -42,6 +42,7 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 const controlAttributeNames = Object.freeze({
   className: "class", htmlFor: "for", id: "id", type: "type", required: "required", disabled: "disabled",
   "aria-label": "aria-label", "aria-describedby": "aria-describedby", "aria-invalid": "aria-invalid",
+  "aria-pressed": "aria-pressed",
   role: "role", "aria-atomic": "aria-atomic",
 });
 export function controlAttributes(props) {
@@ -56,12 +57,13 @@ export function controlAttributes(props) {
 
 /**
  * @param {string} token
- * @param {Pick<typeof import("./vendor/notelligent-ui/notelligent-ui.mjs"), "buttonProps" | "iconButtonProps" | "inputProps" | "fieldProps" | "statusProps" | "badgeProps" | "applyStatus">} ui
+ * @param {Pick<typeof import("./vendor/notelligent-ui/notelligent-ui.mjs"), "buttonProps" | "iconButtonProps" | "filterButtonProps" | "inputProps" | "fieldProps" | "statusProps" | "badgeProps" | "applyStatus">} ui
  */
 export function startBoard(token, ui) {
-  const { buttonProps, iconButtonProps, inputProps, fieldProps, badgeProps, statusProps, applyStatus } = ui;
+  const { buttonProps, iconButtonProps, filterButtonProps, inputProps, fieldProps, badgeProps, statusProps, applyStatus } = ui;
   const button = (options) => controlAttributes(buttonProps(options));
   const iconButton = (className, label) => controlAttributes(iconButtonProps({ icon: "close", label, variant: "quiet", size: "compact", className }));
+  const filterButton = (pressed) => controlAttributes(filterButtonProps({ pressed, size: "compact", className: "tab" }));
   const errorNotice = (urgency, className = "error", id) => controlAttributes({ ...statusProps({ tone: "error", urgency, className }), id });
 
   const icons = {
@@ -321,10 +323,10 @@ export function startBoard(token, ui) {
               ${repos.map((repo) => `<option value="${esc(repo)}">${esc(repo)}</option>`).join("")}
             </select>${svg("down", "down")}
           </label>
-          <nav class="tabs" aria-label="Task filter">
-            <button class="tab nui-focus" data-filter="all" aria-pressed="${state.filter === "all"}">All <span class="count">${repoTasks.length}</span></button>
-            <button class="tab nui-focus" data-filter="attention" aria-pressed="${state.filter === "attention"}">Needs Attention <span class="count">${repoTasks.filter(isAttention).length}</span></button>
-          </nav>
+          <div class="tabs" role="group" aria-label="Task filter">
+            <button ${filterButton(state.filter === "all")} data-filter="all">All <span class="count">${repoTasks.length}</span></button>
+            <button ${filterButton(state.filter === "attention")} data-filter="attention">Needs Attention <span class="count">${repoTasks.filter(isAttention).length}</span></button>
+          </div>
         </div>
       </header>
       <div class="groups">
@@ -332,7 +334,7 @@ export function startBoard(token, ui) {
           const group = visible.filter((task) => task.stage === stageId);
           if (state.filter === "attention" && group.length === 0) return "";
           return `
-            <details class="stage" data-stage="${stageName}" ${state.filter === "attention" || state.expanded.has(stageName) ? "open" : ""}>
+            <details class="stage nui-disclosure" data-stage="${stageName}" ${state.filter === "attention" || state.expanded.has(stageName) ? "open" : ""}>
               <summary class="nui-focus">${svg("chevron", "chevron")}<span class="stage-label">${stageName}</span><span class="count">${group.length}</span></summary>
               ${group.length ? `<div class="task-list">${group.map(card).join("")}</div>` : ""}
             </details>
@@ -402,7 +404,7 @@ export function startBoard(token, ui) {
     const result = evaluation === "PASSED" ? "passed" : evaluation === "FAILED" ? "failed" : "pending";
     const label = evaluation === "PASSED" ? "Passed" : evaluation === "FAILED" ? "Failed" : evaluation === "NOT_APPLICABLE" ? "Not applicable" : "Pending";
     return `
-      <details class="criterion ${result}">
+      <details class="criterion nui-disclosure ${result}">
         <summary class="nui-focus">${svg(result === "passed" ? "done" : result === "failed" ? "failed" : "pending", "criterion-icon")}<span class="criterion-text"><span class="criterion-id">${esc(id)}</span><span>${esc(title)}</span></span><span class="sr-only">${label}</span>${svg("chevron", "chevron")}</summary>
         <div class="criterion-body"><b>${label}</b>${evidence ? `<br>Evidence: ${esc(evidence)}` : ""}${reason ? `<br>Reason: ${esc(reason)}` : ""}</div>
       </details>
@@ -497,7 +499,7 @@ export function startBoard(token, ui) {
       <div class="history-row"><b>${esc(row.action)}</b><div class="history-meta">${esc(row.actor)} · ${esc(row.at)}</div></div>
     `).join("") || '<div class="note">No history</div>';
     const allGates = (task.gates || []).map((item) => `
-      <details class="fold">
+      <details class="fold nui-disclosure">
         <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>${esc(item.name)}</h2><span class="small-count">${item.conditions.length} conditions</span></summary>
         <div class="gate-list">${item.conditions.map((condition) => criterion(
           condition.id, condition.text,
@@ -514,7 +516,7 @@ export function startBoard(token, ui) {
         <h1>${esc(task.title)}</h1>
         <div class="detail-meta"><span class="stage-tag">${esc(stageTitle(task.stage))}</span><span class="separator">/</span>${statusMarkup(task)}</div>
       </header>
-      <details class="fold" open>
+      <details class="fold nui-disclosure" open>
         <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>Task overview</h2></summary>
         <div class="gate-list">
           <div class="item-row"><b>Purpose</b><div class="note">${esc(task.purpose || "Not recorded")}</div></div>
@@ -533,11 +535,11 @@ export function startBoard(token, ui) {
         <div class="section-title"><h2>${esc(gate?.name || "Completion")}</h2><span class="gate-count">${gateCount(task)}</span></div>
         <div class="gate-list">${gateConditions}</div>
       </section>
-      <details class="fold">
+      <details class="fold nui-disclosure">
         <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>Acceptance Criteria</h2><span class="gate-count">${task.acceptanceSummary?.passed ?? 0}/${task.acceptanceSummary?.total ?? 0}</span></summary>
         <div class="gate-list">${acceptanceCriteria}</div>
       </details>
-      <details class="fold">
+      <details class="fold nui-disclosure">
         <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>All gates</h2></summary>
         <div class="gate-list">${allGates}</div>
       </details>
@@ -562,7 +564,7 @@ export function startBoard(token, ui) {
         <div class="section-title"><h2>Human decisions</h2></div>
         ${decisions}
       </section>
-      <details class="fold">
+      <details class="fold nui-disclosure">
         <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>History</h2></summary>
         ${history}
       </details>
@@ -586,7 +588,7 @@ export function startBoard(token, ui) {
           <p class="note">Stage-specific pass conditions.</p>
         </header>
         ${(definitions?.gates || []).map((gate, index) => `
-          <details class="fold" ${index === 0 ? "open" : ""}>
+          <details class="fold nui-disclosure" ${index === 0 ? "open" : ""}>
             <summary class="section-summary nui-focus">${svg("chevron", "chevron")}<h2>${esc(gate.name)}</h2><span class="small-count">${gate.conditions.length} conditions</span></summary>
             <ul class="definition-list">${gate.conditions.map((condition) => `<li>${esc(condition.id)} ${esc(condition.text)}</li>`).join("")}</ul>
           </details>
@@ -613,7 +615,7 @@ export function startBoard(token, ui) {
     showDetail(`
       <div class="definition">
         <header class="detail-header">
-          <button class="nui-focus icon-button detail-close" data-action="back" aria-label="Close" title="Close">${svg("close")}</button>
+          <button ${iconButton("nui-focus icon-button detail-close", "Close")} data-action="back" title="Close">${svg("close")}</button>
           <h1>Archived tasks</h1>
         </header>
         ${archived.length ? archived.map((task) => `
