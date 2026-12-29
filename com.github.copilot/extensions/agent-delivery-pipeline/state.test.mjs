@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createTaskStore, parseMcpMergedStatus } from "./state.mjs";
+import { renderBoardHtml } from "./board-server.mjs";
 
 function temporaryStore(t) {
     const directory = mkdtempSync(join(tmpdir(), "agent-delivery-pipeline-"));
@@ -329,7 +330,7 @@ test("Acceptance Criteria changes require human approval", (t) => {
 });
 
 test("restored board exposes all six stages and hides no-task cards", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     for (const stage of ["PLANNING", "IMPLEMENTING", "VERIFYING", "REVIEWING", "APPROVAL", "DONE"]) {
         assert.ok(html.includes(stage));
     }
@@ -338,7 +339,7 @@ test("restored board exposes all six stages and hides no-task cards", () => {
 });
 
 test("board retains the attached v8 split-view design", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     assert.ok(html.includes(".app.has-detail{grid-template-columns:minmax(0,.88fr) minmax(0,1.12fr)}"));
     assert.ok(html.includes(".task-item{position:relative}"));
     assert.ok(html.includes(".task-links{"));
@@ -347,14 +348,14 @@ test("board retains the attached v8 split-view design", () => {
 });
 
 test("board keeps uniform task-card padding", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     assert.ok(html.includes(".task{width:100%;display:block;position:relative;padding:12px 14px"));
     assert.ok(!html.includes("padding-bottom:5px"));
     assert.ok(!html.includes(".has-detail .task{padding:10px"));
 });
 
 test("board exposes decision resolution without manual completion or merge overrides", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     assert.ok(!html.includes('data-action="new-task"'));
     assert.ok(!html.includes('id="approval-form"'));
     assert.ok(!html.includes('id="merge-form"'));
@@ -493,7 +494,7 @@ test("manual archive excludes task from board and includes it in archive view", 
 });
 
 test("board polling preserves detail drafts, scroll, details, and hidden visibility", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     assert.ok(html.includes('document.addEventListener("visibilitychange"'));
     assert.ok(html.includes("setInterval"));
     assert.ok(html.includes("3000"));
@@ -503,7 +504,7 @@ test("board polling preserves detail drafts, scroll, details, and hidden visibil
 });
 
 test("board uses session deep link icons and has archived-task UI", () => {
-    const html = readFileSync(new URL("./board.html", import.meta.url), "utf8");
+    const html = renderBoardHtml("fixture-token");
     assert.ok(html.includes("ghapp://sessions/"));
     assert.ok(!html.includes("Session${sessions.length"));
     assert.ok(html.includes("archivedView"));

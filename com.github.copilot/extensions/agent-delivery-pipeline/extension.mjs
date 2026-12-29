@@ -1,6 +1,4 @@
-import { createServer } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, delimiter } from "node:path";
 import { execFile } from "node:child_process";
@@ -8,6 +6,7 @@ import { promisify } from "node:util";
 import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
 import manifest from "./extension.json" with { type: "json" };
 import { createTaskStore, githubUrl, parseMcpMergedStatus } from "./state.mjs";
+import { startBoardServer } from "./board-server.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,110 +14,7 @@ const copilotHome = process.env.COPILOT_HOME || join(homedir(), ".copilot");
 const dataDirectory = join(copilotHome, "extensions", "agent-delivery-pipeline", "artifacts");
 mkdirSync(dataDirectory, { recursive: true });
 const store = createTaskStore(join(dataDirectory, "tasks.sqlite"));
-const htmlTemplate = readFileSync(new URL("./board.html", import.meta.url), "utf8");
 const servers = new Map();
-
-function jsonResponse(res, status, value) {
-    res.writeHead(status, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-    });
-    res.end(JSON.stringify(value));
-}
-
-async function readJson(req) {
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of req) {
-        size += chunk.length;
-        if (size > 1024 * 1024) throw new Error("Request body exceeds 1 MiB");
-        chunks.push(chunk);
-    }
-    if (chunks.length === 0) return {};
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-function requireToken(req, token) {
-    const supplied = req.headers["x-board-token"];
-    if (typeof supplied !== "string") return false;
-    const expected = Buffer.from(token);
-    const actual = Buffer.from(supplied);
-    return expected.length === actual.length && timingSafeEqual(expected, actual);
-}
-
-function requireSameOrigin(req, origin) {
-    return req.headers.origin === origin || (req.method === "GET" && req.headers.origin === undefined);
-}
-
-function executeCommand(command) {
-    if (command.operation !== "resolve_decision") throw new Error("Unsupported board operation");
-    if (typeof command.approved !== "boolean") throw new Error("Decision outcome required");
-    return store.resolveDecision(command.taskId, command.decisionId, command.response, command.approved, "human");
-}
-
-async function startServer(instanceId) {
-    const token = randomBytes(32).toString("base64url");
-    let origin = "";
-    const server = createServer(async (req, res) => {
-        const host = req.headers.host;
-        if (!origin || host !== origin.slice("http://".length)) {
-            jsonResponse(res, 403, { error: "Invalid host" });
-            return;
-        }
-        const url = new URL(req.url ?? "/", origin);
-        if (url.pathname === "/" && req.method === "GET") {
-            res.writeHead(200, {
-                "content-type": "text/html; charset=utf-8",
-                "cache-control": "no-store",
-                "x-content-type-options": "nosniff",
-                "referrer-policy": "no-referrer",
-                "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; object-src 'none'",
-            });
-            res.end(htmlTemplate.replaceAll("__TOKEN__", token));
-            return;
-        }
-        if (!requireToken(req, token)) {
-            jsonResponse(res, 403, { error: "Forbidden" });
-            return;
-        }
-        if (!requireSameOrigin(req, origin)) {
-            jsonResponse(res, 403, { error: "Invalid origin" });
-            return;
-        }
-        try {
-            if (url.pathname === "/api/board" && req.method === "GET") {
-                jsonResponse(res, 200, store.listTasks());
-            } else if (url.pathname === "/api/attention" && req.method === "GET") {
-                jsonResponse(res, 200, store.attentionTasks());
-            } else if (url.pathname === "/api/archived" && req.method === "GET") {
-                jsonResponse(res, 200, store.listArchivedTasks());
-            } else if (url.pathname === "/api/task" && req.method === "GET") {
-                jsonResponse(res, 200, store.getTask(url.searchParams.get("id")));
-            } else if (url.pathname === "/api/history" && req.method === "GET") {
-                jsonResponse(res, 200, store.history(url.searchParams.get("taskId")));
-            } else if (url.pathname === "/api/definitions" && req.method === "GET") {
-                jsonResponse(res, 200, store.getDefinitions());
-            } else if (url.pathname === "/api/command" && req.method === "POST") {
-                const command = await readJson(req);
-                jsonResponse(res, 200, executeCommand(command));
-            } else {
-                jsonResponse(res, 404, { error: "Not found" });
-            }
-        } catch (error) {
-            jsonResponse(res, 400, { error: error instanceof Error ? error.message : "Request failed" });
-        }
-    });
-    await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("Canvas server did not bind");
-    origin = `http://127.0.0.1:${address.port}`;
-    servers.set(instanceId, { server, origin });
-    return `${origin}/`;
-}
 
 const intakeInstructions = [
     "When asked to use Agent Delivery Pipeline, save the plan or review to the board even for read-only repository work. Respect any prohibition on board writes. Report a missing tool or failed save instead of claiming success. Open the Canvas if needed.",
@@ -368,9 +264,12 @@ const canvas = createCanvas({
         },
     ],
     open: async (ctx) => {
-        const entry = servers.get(ctx.instanceId);
-        const url = entry ? `${entry.origin}/` : await startServer(ctx.instanceId);
-        return { title: "Agent Delivery Pipeline", url };
+        let entry = servers.get(ctx.instanceId);
+        if (!entry) {
+            entry = await startBoardServer(store);
+            servers.set(ctx.instanceId, entry);
+        }
+        return { title: "Agent Delivery Pipeline", url: `${entry.origin}/` };
     },
     onClose: async (ctx) => {
         const entry = servers.get(ctx.instanceId);

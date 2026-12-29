@@ -65,4 +65,4 @@ node --test com.github.copilot/extensions/agent-delivery-pipeline/*.test.mjs
 
 ## License
 
-Agent Delivery Pipeline is available under the [MIT License](LICENSE).
+Agent Delivery Pipeline is available under the [MIT License](LICENSE). The retained [Notelligent UI stylesheet](com.github.copilot/extensions/agent-delivery-pipeline/vendor/notelligent-ui/README.md) is identified separately.

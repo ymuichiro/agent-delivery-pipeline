@@ -1383,7 +1383,7 @@ export function createTaskStore(databasePath) {
     }
 
     function history(taskId) {
-        return db.prepare("SELECT at, actor, action, detail FROM history WHERE task_id = ? ORDER BY id DESC").all()
+        return db.prepare("SELECT at, actor, action, detail FROM history WHERE task_id = ? ORDER BY id DESC").all(taskId)
             .map((row) => ({
                 at: row.at,
                 actor: row.actor,
