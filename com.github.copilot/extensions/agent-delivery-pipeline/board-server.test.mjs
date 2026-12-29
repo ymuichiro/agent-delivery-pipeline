@@ -22,9 +22,10 @@ test("the loopback decision route rejects malformed commands and keeps the human
     });
     const htmlResponse = await fetch(`${origin}/`);
     assert.equal(htmlResponse.status, 200);
-    assert.match(htmlResponse.headers.get("content-security-policy"), /connect-src 'self'/);
+    assert.equal(htmlResponse.headers.get("content-security-policy"), "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; object-src 'none'");
     const token = (await htmlResponse.text()).match(/const token = "([^"]+)"/)[1];
     const headers = { "x-board-token": token, "content-type": "application/json", origin };
+    assert.equal((await fetch(`${origin}/vendor/notelligent-ui/notelligent-ui.mjs`, { headers })).status, 404);
     const command = { operation: "resolve_decision", taskId: task.id, decisionId, response: "Sample answer", approved: true };
     const send = (body, override = {}) => fetch(`${origin}/api/command`, { method: "POST", headers: { ...headers, ...override }, body: JSON.stringify(body) });
     for (const invalid of [null, { ...command, response: {} }, { ...command, response: "  " }, { ...command, approved: "true" }, { ...command, operation: "transition" }]) {

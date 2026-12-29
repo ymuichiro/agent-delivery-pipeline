@@ -4,14 +4,22 @@ import { readFileSync } from "node:fs";
 
 const htmlTemplate = readFileSync(new URL("./board.html", import.meta.url), "utf8");
 const boardClient = readFileSync(new URL("./board-client.mjs", import.meta.url), "utf8");
-const stylesheet = readFileSync(new URL("./vendor/notelligent-ui/notelligent-ui.css", import.meta.url));
-const expected = readFileSync(new URL("./vendor/notelligent-ui/SHA256SUMS", import.meta.url), "utf8").trim();
-if (expected !== `${createHash("sha256").update(stylesheet).digest("hex")}  notelligent-ui.css`) {
+const vendor = new URL("./vendor/notelligent-ui/", import.meta.url);
+const sourceNames = ["notelligent-ui.css", "notelligent-ui.mjs", "notelligent-ui.d.mts"];
+const sources = sourceNames.map(name => readFileSync(new URL(name, vendor)));
+const expected = readFileSync(new URL("SHA256SUMS", vendor), "utf8").trim();
+const checksums = sourceNames.map((name, index) => `${createHash("sha256").update(sources[index]).digest("hex")}  ${name}`);
+if (expected !== checksums.join("\n")) {
     throw new Error("Notelligent UI checksum mismatch");
+}
+const [stylesheet, uiModule] = sources.map(source => source.toString("utf8"));
+if (/<\/script/i.test(uiModule) || /<\/style/i.test(stylesheet)) {
+    throw new Error("Notelligent UI source cannot be embedded in the board");
 }
 
 export function renderBoardHtml(token) {
-    return htmlTemplate.replace("__NOTELLIGENT_UI__", () => stylesheet.toString("utf8"))
+    return htmlTemplate.replace("__NOTELLIGENT_UI__", () => stylesheet)
+        .replace("__NOTELLIGENT_MODULE__", () => uiModule)
         .replace("__BOARD_CLIENT__", () => boardClient)
         .replace("__TOKEN__", () => token);
 }

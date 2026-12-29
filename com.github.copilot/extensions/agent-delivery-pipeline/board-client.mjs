@@ -34,7 +34,36 @@ export function decisionNoticeFor(notice, taskId, decisionId) {
   return notice?.taskId === taskId && notice.decisionId === decisionId ? notice.message : "";
 }
 
-export function startBoard(token) {
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+}[char]));
+
+// Serialize only the HTML attributes provided by the shared native-control API.
+const controlAttributeNames = Object.freeze({
+  className: "class", htmlFor: "for", id: "id", type: "type", required: "required", disabled: "disabled",
+  "aria-label": "aria-label", "aria-describedby": "aria-describedby", "aria-invalid": "aria-invalid",
+  role: "role", "aria-atomic": "aria-atomic",
+});
+export function controlAttributes(props) {
+  return Object.entries(props).flatMap(([key, value]) => {
+    if (!Object.hasOwn(controlAttributeNames, key)) throw new Error("Unknown board control attribute");
+    if (value === undefined) return [];
+    const name = controlAttributeNames[key];
+    if (name === "required" || name === "disabled") return value ? [name] : [];
+    return [`${name}="${escapeHtml(value)}"`];
+  }).join(" ");
+}
+
+/**
+ * @param {string} token
+ * @param {Pick<typeof import("./vendor/notelligent-ui/notelligent-ui.mjs"), "buttonProps" | "iconButtonProps" | "inputProps" | "fieldProps" | "statusProps" | "badgeProps" | "applyStatus">} ui
+ */
+export function startBoard(token, ui) {
+  const { buttonProps, iconButtonProps, inputProps, fieldProps, badgeProps, statusProps, applyStatus } = ui;
+  const button = (options) => controlAttributes(buttonProps(options));
+  const iconButton = (className, label) => controlAttributes(iconButtonProps({ icon: "close", label, variant: "quiet", size: "compact", className }));
+  const errorNotice = (urgency, className = "error", id) => controlAttributes({ ...statusProps({ tone: "error", urgency, className }), id });
+
   const icons = {
     close:'<path d="m6 6 12 12M18 6 6 18"/>',
     archive:'<path d="M4 7h16M5 7l1 13h12l1-13M3 4h18v3H3zM9 11h6"/>',
@@ -56,9 +85,7 @@ export function startBoard(token) {
     link:'<path d="M14 4h6v6m0-6-9 9m7 0v6H5V6h6"/>'
   };
   const svg = (name, cls = "") => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${icons[name] || ""}</svg>`;
-  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
-    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
-  }[char]));
+  const esc = escapeHtml;
   const stageOrder = [
     ["PLANNING", "Planning"],
     ["IMPLEMENTING", "Implementing"],
@@ -165,7 +192,8 @@ export function startBoard(token) {
   function statusMarkup(task) {
     const icon = task.stage === "DONE" ? "done" : statusIcon(task.status);
     const label = task.stage === "DONE" ? "Done" : statusName(task);
-    return `<span class="status ${icon}">${svg(icon)}${esc(label)}</span>`;
+    const tone = icon === "blocked" ? "error" : icon === "waiting" ? "warning" : "neutral";
+    return `<span ${controlAttributes(badgeProps({ tone, className: `status ${icon}` }))}>${svg(icon)}${esc(label)}</span>`;
   }
 
   const focusables = "button,select,summary,textarea,input,a[href]";
@@ -283,12 +311,12 @@ export function startBoard(token) {
       <header class="top">
         <div class="topline">
           <h1>Agent Delivery Pipeline</h1>
-          <button class="nui-focus icon-button" data-action="definitions" aria-label="Gate definitions" title="Gate definitions">${svg("definitions")}</button>
+          <button ${button({ variant: "quiet", size: "compact", className: "nui-focus icon-button" })} data-action="definitions" aria-label="Gate definitions" title="Gate definitions">${svg("definitions")}</button>
         </div>
-        <div id="poll-error" class="error" role="status">${esc(pollError)}</div>
+        <div ${errorNotice("polite", "error", "poll-error")}>${esc(pollError)}</div>
         <div class="controls">
           <label class="repo-wrap">${svg("repo")}<span class="sr-only">Repository</span>
-            <select id="repo" class="nui-focus">
+            <select ${controlAttributes(inputProps({ id: "repo", className: "nui-focus" }))}>
               <option value="all">All repositories</option>
               ${repos.map((repo) => `<option value="${esc(repo)}">${esc(repo)}</option>`).join("")}
             </select>${svg("down", "down")}
@@ -434,24 +462,27 @@ export function startBoard(token) {
         <div>${esc(finding.description)}</div>
       </div>
     `).join("") || '<div class="note">No review findings</div>';
-    const decisions = (task.decisions || []).map((decision) => `
+    const decisions = (task.decisions || []).map((decision) => {
+      const field = decision.status === "PENDING" ? fieldProps({ id: `answer-${decision.id}`, required: true }) : null;
+      const notice = decisionNoticeFor(state.decisionNotice, task.id, decision.id);
+      return `
       <div class="item-row">
         <div class="item-row-head"><b>${esc(decision.status)}</b></div>
         <div>${esc(decision.question)}</div>
-        ${decision.status === "PENDING" ? `
+        ${field ? `
           <form data-decision="${esc(decision.id)}" data-task="${esc(task.id)}">
-            <label class="form-label" for="answer-${esc(decision.id)}">Your response</label>
-            <textarea class="nui-input" id="answer-${esc(decision.id)}" required></textarea>
+            <label ${controlAttributes({ ...field.label, className: `${field.label.className} form-label` })}>Your response</label>
+            <textarea ${controlAttributes(field.control)}></textarea>
             <div class="button-row">
-              <button type="submit" class="quiet nui-button" value="reject">Request changes</button>
-              <button type="submit" class="primary nui-button nui-button--primary" value="approve">Approve</button>
+              <button ${button({ variant: "quiet", type: "submit", className: "quiet" })} value="reject">Request changes</button>
+              <button ${button({ variant: "primary", type: "submit", className: "primary" })} value="approve">Approve</button>
             </div>
-            <div role="alert" class="error"></div>
+            <div ${errorNotice("assertive", "error", `${field.control.id}-error`)}></div>
           </form>` : `<div class="note">${decision.approved ? "Approved" : "Changes requested"} · ${esc(decision.response)}</div>`}
-
-        ${decisionNoticeFor(state.decisionNotice, task.id, decision.id) ? `<div role="status" class="error decision-notice">${esc(decisionNoticeFor(state.decisionNotice, task.id, decision.id))}</div>` : ""}
+        ${notice ? `<div ${errorNotice("polite", "error decision-notice")}>${esc(notice)}</div>` : ""}
       </div>
-    `).join("") || '<div class="note">No decisions</div>';
+    `;
+    }).join("") || '<div class="note">No decisions</div>';
     const linkedSessions = task.sessions?.length
       ? task.sessions
       : task.sessionId
@@ -462,7 +493,7 @@ export function startBoard(token) {
         ${svg("chat")}<span>${esc(session.title)}</span>${svg("link")}
       </a>
     `).join("") || '<div class="note">No linked sessions</div>';
-    const history = historyError ? `<div class="error" role="status">${esc(historyError)}</div>` : historyRows.map((row) => `
+    const history = historyError ? `<div ${errorNotice("polite")}>${esc(historyError)}</div>` : historyRows.map((row) => `
       <div class="history-row"><b>${esc(row.action)}</b><div class="history-meta">${esc(row.actor)} · ${esc(row.at)}</div></div>
     `).join("") || '<div class="note">No history</div>';
     const allGates = (task.gates || []).map((item) => `
@@ -478,7 +509,7 @@ export function startBoard(token) {
     `).join("");
     showDetail(`
       <header class="detail-header">
-        <button class="nui-focus icon-button detail-close" data-action="back" aria-label="Close detail" title="Close">${svg("close")}</button>
+        <button ${iconButton("nui-focus icon-button detail-close", "Close detail")} data-action="back" title="Close">${svg("close")}</button>
         <div class="detail-ref"><span class="detail-repo">${svg("repo")}<span>${esc(task.repository || "Repository not linked")}</span></span>${prLink(task)}</div>
         <h1>${esc(task.title)}</h1>
         <div class="detail-meta"><span class="stage-tag">${esc(stageTitle(task.stage))}</span><span class="separator">/</span>${statusMarkup(task)}</div>
@@ -548,8 +579,8 @@ export function startBoard(token) {
       <div class="definition">
         <header class="detail-header">
           <div style="position:absolute;right:0;top:18px;display:flex;gap:8px">
-            <button class="nui-focus icon-button" data-action="archived-view" aria-label="Archived tasks" title="Archived tasks">${svg("archive")}</button>
-            <button class="nui-focus icon-button" data-action="back" aria-label="Close" title="Close">${svg("close")}</button>
+            <button ${button({ variant: "quiet", size: "compact", className: "nui-focus icon-button" })} data-action="archived-view" aria-label="Archived tasks" title="Archived tasks">${svg("archive")}</button>
+            <button ${iconButton("nui-focus icon-button", "Close")} data-action="back" title="Close">${svg("close")}</button>
           </div>
           <h1>Gate definitions</h1>
           <p class="note">Stage-specific pass conditions.</p>
@@ -626,8 +657,7 @@ export function startBoard(token) {
     if (!element) {
       element = document.createElement("div");
       element.id = "operation-error";
-      element.className = "error";
-      element.setAttribute("role", "alert");
+      applyStatus(element, { tone: "error", urgency: "assertive", className: "error" });
       detail.prepend(element);
     }
     element.textContent = error instanceof Error ? error.message : "Operation failed.";
@@ -657,6 +687,14 @@ export function startBoard(token) {
     }
   });
 
+  function showDecisionError(answer, error, message, invalid = false) {
+    const props = inputProps({ invalid, describedBy: message ? error.id : undefined });
+    answer.setAttribute("aria-invalid", String(props["aria-invalid"]));
+    if (props["aria-describedby"]) answer.setAttribute("aria-describedby", props["aria-describedby"]);
+    else answer.removeAttribute("aria-describedby");
+    error.textContent = message;
+  }
+
   detail.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
@@ -667,10 +705,11 @@ export function startBoard(token) {
     try {
       command = decisionCommand(form.dataset.task, form.dataset.decision, answer.value, event.submitter.value);
     } catch (failure) {
-      error.textContent = failure.message;
+      showDecisionError(answer, error, failure.message, !answer.value.trim());
       answer.focus();
       return;
     }
+    showDecisionError(answer, error, "");
     form.setAttribute("aria-busy", "true");
     answer.readOnly = true;
     const buttons = form.querySelectorAll("button");
@@ -686,7 +725,7 @@ export function startBoard(token) {
       }
       await refresh();
     } catch (failure) {
-      error.textContent = failure.message;
+      showDecisionError(answer, error, failure.message);
       form.removeAttribute("aria-busy");
       answer.readOnly = false;
       buttons.forEach(button => button.disabled = false);
@@ -701,7 +740,7 @@ export function startBoard(token) {
   });
 
   refresh().catch((error) => {
-    board.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    board.innerHTML = `<div ${errorNotice("assertive")}>${esc(error.message)}</div>`;
   });
   setInterval(() => {
     if (!document.hidden) refresh().catch(() => {});

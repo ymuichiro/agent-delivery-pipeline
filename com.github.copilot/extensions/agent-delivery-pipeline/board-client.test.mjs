@@ -1,20 +1,47 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { decisionCommand, decisionNoticeFor, latestRequest, saveDecision } from "./board-client.mjs";
+import { controlAttributes, decisionCommand, decisionNoticeFor, latestRequest, saveDecision } from "./board-client.mjs";
 import { renderBoardHtml } from "./board-server.mjs";
+import { buttonProps, fieldProps, statusProps } from "./vendor/notelligent-ui/notelligent-ui.mjs";
 
-test("the board embeds the fixed stylesheet exactly and uses its controls", () => {
-    const css = readFileSync(new URL("./vendor/notelligent-ui/notelligent-ui.css", import.meta.url), "utf8");
-    const hash = createHash("sha256").update(css).digest("hex");
-    assert.equal(hash, "c4197f10cbeb86f046c68131ef87647bf970c6a9c76f03e6689e68a3a0336d4a");
+test("the board embeds the fixed stylesheet and module exactly without loading external script", () => {
+    const vendor = new URL("./vendor/notelligent-ui/", import.meta.url);
+    const expected = {
+        "notelligent-ui.css": "ef9fa4b4432746f317f1d80790f96ee2ca129596045962efe54ade5a07593630",
+        "notelligent-ui.mjs": "a89f73bb61699f232a456b44500ce5358d116ba909838f7b41fc40ec671a4034",
+        "notelligent-ui.d.mts": "385c889b9c14496b78066033ed0f146f986f8443edf7dfbe962c853929448911",
+    };
     const html = renderBoardHtml("synthetic-token");
-    assert.ok(html.includes(css));
-    assert.ok(html.includes("nui-button nui-button--primary"));
-    assert.ok(html.includes('class="nui-input"'));
+    for (const [name, hash] of Object.entries(expected)) {
+        const source = readFileSync(new URL(name, vendor), "utf8");
+        assert.equal(createHash("sha256").update(source).digest("hex"), hash);
+        if (!name.endsWith(".d.mts")) assert.ok(html.includes(source));
+    }
     assert.ok(html.includes('const token = "synthetic-token"'));
     assert.ok(!html.includes("__BOARD_CLIENT__"));
+    assert.ok(!html.includes("__NOTELLIGENT_MODULE__"));
+    assert.doesNotMatch(html, /<script[^>]*\bsrc=/);
+    const module = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+    const parsed = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: module, encoding: "utf8" });
+    assert.equal(parsed.status, 0, parsed.stderr);
+});
+
+test("shared attributes are serialized safely, with native type and label relationships", () => {
+    const button = controlAttributes(buttonProps({ variant: "primary", type: "submit", disabled: false, className: 'primary" onclick="bad' }));
+    assert.match(button, /type="submit"/);
+    assert.match(button, /nui-button--primary/);
+    assert.doesNotMatch(button, /disabled|onclick="bad/);
+    assert.match(button, /&quot;/);
+    const field = fieldProps({ id: "answer-sample", required: true, error: true });
+    assert.match(controlAttributes(field.label), /for="answer-sample"/);
+    assert.match(controlAttributes(field.control), /aria-describedby="answer-sample-error"/);
+    assert.match(controlAttributes(field.control), /aria-invalid="true"/);
+    assert.match(controlAttributes(field.control), /\brequired\b/);
+    assert.match(controlAttributes(statusProps({ tone: "error", urgency: "assertive" })), /role="alert"/);
+    assert.throws(() => controlAttributes({ onclick: "bad" }), /Unknown board control attribute/);
 });
 
 test("an old detail or poll result cannot supersede a later selection or close", () => {
